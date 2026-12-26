@@ -59,8 +59,8 @@ class Settings(BaseSettings):
     smtp_from: str = "reports@example.test"
     max_pdf_attachment_bytes: int = Field(default=8_388_608, ge=1024)
 
-    session_absolute_hours: int = Field(default=12, ge=1, le=168)
-    session_idle_minutes: int = Field(default=60, ge=5, le=1440)
+    session_absolute_hours: int = Field(default=168, ge=1, le=720)
+    session_idle_minutes: int = Field(default=10080, ge=5, le=43200)
     invite_token_hours: int = Field(default=72, ge=1, le=336)
     reset_token_hours: int = Field(default=2, ge=1, le=24)
     verify_token_hours: int = Field(default=48, ge=1, le=168)

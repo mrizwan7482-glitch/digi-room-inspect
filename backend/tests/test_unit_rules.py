@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import pytest
 
+from app.core.config import Settings
 from app.services.checklist import (
     decide,
     default_checklist_definition,
@@ -96,3 +97,22 @@ def test_image_processing_strips_and_thumbs():
     )
     assert stamped.digest == processed.digest
     assert stamped.full_bytes != processed.full_bytes
+
+
+def test_seven_day_session_defaults_and_bounds():
+    s = Settings(_env_file=None, postgres_password="test_strong_password_12345")
+    assert s.session_absolute_hours == 168
+    assert s.session_idle_minutes == 10080
+
+    s_prod = Settings(
+        _env_file=None,
+        app_env="production",
+        public_base_url="https://digiroominspect.duckdns.org",
+        cookie_secure=True,
+        smtp_security="starttls",
+        postgres_password="test_strong_password_12345",
+        session_absolute_hours=168,
+        session_idle_minutes=10080,
+    )
+    assert s_prod.session_absolute_hours == 168
+    assert s_prod.session_idle_minutes == 10080
