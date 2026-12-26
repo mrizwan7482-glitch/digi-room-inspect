@@ -45,16 +45,31 @@ function mapFetchFailure(
   return new ApiError(fallbackStatus, "NETWORK_ERROR", networkMessage);
 }
 
+function cancelResponseBody(res: Response): void {
+  const body = res.body as { cancel?: () => Promise<void> } | null | undefined;
+  if (body && typeof body.cancel === "function") {
+    void Promise.resolve(body.cancel()).catch(() => {});
+  }
+}
+
 async function readResponseText(res: Response, signal: AbortSignal): Promise<string> {
   if (signal.aborted) {
+    cancelResponseBody(res);
     throw new DOMException("The operation was aborted.", "AbortError");
   }
+  const textPromise = res.text();
+  // Prevent unhandled rejection if res.text() rejects after abort cancels the stream
+  textPromise.catch(() => {});
+
   let onAbort: (() => void) | undefined;
   try {
     return await Promise.race([
-      res.text(),
+      textPromise,
       new Promise<never>((_resolve, reject) => {
-        onAbort = () => reject(new DOMException("The operation was aborted.", "AbortError"));
+        onAbort = () => {
+          cancelResponseBody(res);
+          reject(new DOMException("The operation was aborted.", "AbortError"));
+        };
         signal.addEventListener("abort", onAbort, { once: true });
       }),
     ]);

@@ -98,7 +98,7 @@ describe("api client", () => {
     });
   });
 
-  it("maps network failures and clears timeout on successful request", async () => {
+  it("maps network failures and clears timeout without cancelling body on success", async () => {
     vi.stubGlobal("fetch", vi.fn().mockRejectedValueOnce(new TypeError("Failed to fetch")));
     await expect(apiFetch("/auth/me")).rejects.toMatchObject({
       status: 0,
@@ -107,10 +107,18 @@ describe("api client", () => {
 
     vi.useFakeTimers();
     const clearSpy = vi.spyOn(globalThis, "clearTimeout");
-    vi.stubGlobal("fetch", vi.fn().mockResolvedValueOnce(jsonResponse({ status: "ok" })));
+    const cancelSpy = vi.fn().mockResolvedValue(undefined);
+    const okResponse = {
+      ok: true,
+      status: 200,
+      body: { cancel: cancelSpy },
+      text: () => Promise.resolve(JSON.stringify({ status: "ok" })),
+    } as unknown as Response;
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValueOnce(okResponse));
     const result = await apiFetch<{ status: string }>("/health/live", { timeoutMs: 500 });
     expect(result).toEqual({ status: "ok" });
     expect(clearSpy).toHaveBeenCalled();
+    expect(cancelSpy).not.toHaveBeenCalled();
   });
 
   it("times out while waiting for response headers", async () => {
@@ -136,12 +144,21 @@ describe("api client", () => {
     await expectation;
   });
 
-  it("times out while reading a stalled response body", async () => {
+  it("times out and cancels response body stream while reading a stalled body", async () => {
     vi.useFakeTimers();
+    let rejectText!: (err: unknown) => void;
+    const cancelSpy = vi.fn().mockImplementation(() => {
+      rejectText(new Error("Stream cancelled"));
+      return Promise.resolve();
+    });
     const stalledResponse = {
       ok: true,
       status: 200,
-      text: () => new Promise<string>(() => {}),
+      body: { cancel: cancelSpy },
+      text: () =>
+        new Promise<string>((_resolve, reject) => {
+          rejectText = reject;
+        }),
     } as unknown as Response;
     vi.stubGlobal("fetch", vi.fn().mockResolvedValueOnce(stalledResponse));
 
@@ -152,9 +169,10 @@ describe("api client", () => {
     });
     await vi.advanceTimersByTimeAsync(250);
     await expectation;
+    expect(cancelSpy).toHaveBeenCalledTimes(1);
   });
 
-  it("supports external AbortSignal cancellation without misreporting timeout", async () => {
+  it("supports external AbortSignal cancellation during fetch and body read", async () => {
     const external = new AbortController();
     vi.stubGlobal(
       "fetch",
@@ -174,6 +192,25 @@ describe("api client", () => {
       status: 0,
       code: "REQUEST_ABORTED",
     });
+
+    const externalBody = new AbortController();
+    const cancelSpy = vi.fn().mockResolvedValue(undefined);
+    const stalledBodyResponse = {
+      ok: true,
+      status: 200,
+      body: { cancel: cancelSpy },
+      text: () => new Promise<string>(() => {}),
+    } as unknown as Response;
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValueOnce(stalledBodyResponse));
+
+    const bodyPending = apiFetch("/reports", { signal: externalBody.signal, timeoutMs: 10_000 });
+    await Promise.resolve();
+    externalBody.abort();
+    await expect(bodyPending).rejects.toMatchObject({
+      status: 0,
+      code: "REQUEST_ABORTED",
+    });
+    expect(cancelSpy).toHaveBeenCalledTimes(1);
   });
 });
 
@@ -311,6 +348,40 @@ describe("AuthProvider", () => {
     expect(qc.getQueryData(["cached-visit"])).toBeUndefined();
     const [, logoutInit] = fetchMock.mock.calls[2];
     expect((logoutInit.headers as Headers).get("X-CSRF-Token")).toBe("tok-login");
+  });
+
+  it("clears local auth state when logout returns 401 for an expired backend session", async () => {
+    const qc = new QueryClient();
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(
+        jsonResponse({
+          user: {
+            id: "u4",
+            name: "Admin",
+            email: "admin@home2.test",
+            role: "ADMIN",
+            active: true,
+            verified: true,
+          },
+          csrf_token: "tok-expired",
+        }),
+      )
+      .mockResolvedValueOnce(jsonResponse({ code: "UNAUTHENTICATED", message: "Session expired." }, 401));
+    vi.stubGlobal("fetch", fetchMock);
+
+    renderAuthProbe(qc);
+    await waitFor(() => expect(screen.getByTestId("user")).toHaveTextContent("admin@home2.test:ADMIN"));
+    qc.setQueryData(["stale"], { ok: true });
+
+    await act(async () => {
+      screen.getByText("logout").click();
+    });
+
+    await waitFor(() => expect(screen.getByTestId("user")).toHaveTextContent("none"));
+    expect(getCsrfToken()).toBeNull();
+    expect(screen.getByTestId("error")).toHaveTextContent("none");
+    expect(qc.getQueryData(["stale"])).toBeUndefined();
   });
 
   it("preserves auth state on logout HTTP/network failure and allows retry in UI", async () => {

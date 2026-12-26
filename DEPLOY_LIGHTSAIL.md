@@ -381,6 +381,8 @@ docker compose --env-file .env.prod -f infra/compose.prod.yaml ps
 curl -fsS https://digiroominspect.duckdns.org/api/v1/health/ready
 ```
 
+> **If `.env.prod` already exists on the server:** Do not overwrite `.env.prod` from `.env.prod.example`. Preserve all existing secrets/settings and only add or update `SESSION_ABSOLUTE_HOURS=168` and `SESSION_IDLE_MINUTES=10080` if needed before running `up -d`.
+
 ---
 
 ## 16. Troubleshooting Commands
