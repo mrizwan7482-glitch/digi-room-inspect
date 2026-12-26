@@ -1,14 +1,16 @@
 from __future__ import annotations
 
 import uuid
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 
 import pytest
 from sqlalchemy import text
 from sqlalchemy.exc import DBAPIError
 
 from app.core.clock import set_clock_override
-from app.models import ReportRecipient
+from app.core.config import get_settings
+from app.core.security import digest_token
+from app.models import ReportRecipient, SessionRecord
 from app.worker import run_worker_tick
 from tests.conftest import login_client, make_synthetic_jpeg, seed_user
 
@@ -856,6 +858,105 @@ def test_delete_user_and_reuse_identifier(db_session, make_client):
         },
     )
     assert re_mgr.status_code == 201, re_mgr.text
+
+
+def test_seven_day_session_lifecycle(db_session, make_client, monkeypatch):
+    seed_user(
+        db_session,
+        name="Session Admin",
+        email_addr="session_admin@example.test",
+        password="AdminPassword123!",
+        role="ADMIN",
+    )
+
+    monkeypatch.setenv("SESSION_ABSOLUTE_HOURS", "168")
+    monkeypatch.setenv("SESSION_IDLE_MINUTES", "10080")
+    get_settings.cache_clear()
+    try:
+        t0 = datetime(2026, 12, 19, 8, 30, 0, tzinfo=UTC)
+        set_clock_override(lambda: t0)
+
+        c = make_client()
+        login_resp = c.post(
+            "/api/v1/auth/login",
+            json={"email": "session_admin@example.test", "password": "AdminPassword123!"},
+        )
+        assert login_resp.status_code == 200
+
+        set_cookie = login_resp.headers.get("set-cookie", "")
+        assert "Max-Age=604800" in set_cookie
+
+        raw_cookie = c.cookies.get("dri_session")
+        assert raw_cookie
+        sess = db_session.query(SessionRecord).filter_by(token_digest=digest_token(raw_cookie)).one()
+        assert sess.created_at == t0
+        assert sess.last_seen_at == t0
+        assert sess.expires_at == t0 + timedelta(hours=168)
+
+        # Active session remains valid well into the 7-day window and refreshes last_seen_at
+        t1 = t0 + timedelta(hours=100)
+        set_clock_override(lambda: t1)
+        assert c.get("/api/v1/auth/me").status_code == 200
+        db_session.expire_all()
+        sess = db_session.query(SessionRecord).filter_by(id=sess.id).one()
+        assert sess.last_seen_at == t1
+
+        t2 = t0 + timedelta(hours=167, minutes=55)
+        set_clock_override(lambda: t2)
+        assert c.get("/api/v1/auth/me").status_code == 200
+        db_session.expire_all()
+        sess = db_session.query(SessionRecord).filter_by(id=sess.id).one()
+        assert sess.last_seen_at == t2
+
+        # Rejected at absolute expiry (168h), even with activity 5 minutes earlier
+        t3 = t0 + timedelta(hours=168)
+        set_clock_override(lambda: t3)
+        expired_resp = c.get("/api/v1/auth/me")
+        assert expired_resp.status_code == 401
+        assert expired_resp.json()["code"] == "UNAUTHENTICATED"
+
+        # Idle timeout rejects inactive session before 168h absolute expiry
+        monkeypatch.setenv("SESSION_IDLE_MINUTES", "60")
+        get_settings.cache_clear()
+        set_clock_override(lambda: t0)
+        c_idle = make_client()
+        login_client(c_idle, "session_admin@example.test", "AdminPassword123!")
+        idle_cookie = c_idle.cookies.get("dri_session")
+        assert idle_cookie
+
+        set_clock_override(lambda: t0 + timedelta(minutes=59))
+        assert c_idle.get("/api/v1/auth/me").status_code == 200
+
+        t_idle_expired = t0 + timedelta(minutes=59 + 60)
+        set_clock_override(lambda: t_idle_expired)
+        idle_resp = c_idle.get("/api/v1/auth/me")
+        assert idle_resp.status_code == 401
+        assert "inactivity" in idle_resp.json()["message"].lower()
+        db_session.expire_all()
+        idle_sess = db_session.query(SessionRecord).filter_by(token_digest=digest_token(idle_cookie)).one()
+        assert idle_sess.revoked_at == t_idle_expired
+
+        # Revoked session via logout is rejected even if old cookie is replayed
+        monkeypatch.setenv("SESSION_IDLE_MINUTES", "10080")
+        get_settings.cache_clear()
+        set_clock_override(lambda: t0)
+        c_rev = make_client()
+        _, rev_csrf = login_client(c_rev, "session_admin@example.test", "AdminPassword123!")
+        rev_cookie = c_rev.cookies.get("dri_session")
+        assert rev_cookie
+        out_resp = c_rev.post("/api/v1/auth/logout", headers={"X-CSRF-Token": rev_csrf})
+        assert out_resp.status_code == 200
+
+        db_session.expire_all()
+        rev_sess = db_session.query(SessionRecord).filter_by(token_digest=digest_token(rev_cookie)).one()
+        assert rev_sess.revoked_at is not None
+
+        c_replay = make_client()
+        c_replay.cookies.set("dri_session", rev_cookie)
+        replay_resp = c_replay.get("/api/v1/auth/me")
+        assert replay_resp.status_code == 401
+    finally:
+        get_settings.cache_clear()
 
 
 

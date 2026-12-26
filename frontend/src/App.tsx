@@ -1,4 +1,4 @@
-import { type ReactNode, useEffect, useRef } from "react";
+import { type ReactNode, useEffect, useRef, useState } from "react";
 import {
   Link,
   Navigate,
@@ -18,8 +18,9 @@ import {
   LogOut,
   Users,
 } from "lucide-react";
+import { ApiError } from "./lib/api";
 import { useAuth } from "./lib/auth";
-import { BrandLogo, LoadingState } from "./components/Ui";
+import { BrandLogo, ErrorBanner, LoadingState } from "./components/Ui";
 import {
   ForgotPasswordPage,
   LoginPage,
@@ -42,6 +43,30 @@ import {
   InspectionVisitPage,
 } from "./features/inspections/InspectionVisitPage";
 
+function SessionCheckError({
+  message,
+  onRetry,
+}: {
+  message: string;
+  onRetry: () => void;
+}) {
+  return (
+    <div className="auth-page">
+      <div className="auth-card stack">
+        <ErrorBanner message={message} />
+        <div className="row" style={{ justifyContent: "space-between" }}>
+          <button type="button" className="btn btn-primary" onClick={onRetry}>
+            Retry
+          </button>
+          <Link to="/login" className="small">
+            Go to sign in
+          </Link>
+        </div>
+      </div>
+    </div>
+  );
+}
+
 function RequireAuth({
   role,
   children,
@@ -49,9 +74,12 @@ function RequireAuth({
   role?: "ADMIN" | "SUPERVISOR";
   children: ReactNode;
 }) {
-  const { user, loading } = useAuth();
+  const { user, loading, error, refresh } = useAuth();
   const location = useLocation();
   if (loading) return <div className="auth-page"><LoadingState label="Checking session..." /></div>;
+  if (!user && error) {
+    return <SessionCheckError message={error} onRetry={() => void refresh()} />;
+  }
   if (!user) {
     const next = encodeURIComponent(location.pathname + location.search);
     return <Navigate to={`/login?next=${next}`} replace />;
@@ -64,6 +92,8 @@ function RequireAuth({
 
 function TopBar({ homeTo }: { homeTo: string }) {
   const { user, logout } = useAuth();
+  const [signingOut, setSigningOut] = useState(false);
+  const [logoutError, setLogoutError] = useState<string | null>(null);
   const location = useLocation();
   const navigate = useNavigate();
   const isHome = location.pathname === homeTo;
@@ -76,37 +106,88 @@ function TopBar({ homeTo }: { homeTo: string }) {
     }
   };
 
+  const handleLogout = async () => {
+    if (signingOut) return;
+    setSigningOut(true);
+    setLogoutError(null);
+    try {
+      await logout();
+    } catch (err) {
+      setLogoutError(
+        err instanceof ApiError
+          ? err.message
+          : "Could not sign out. Check your connection and try again.",
+      );
+    } finally {
+      setSigningOut(false);
+    }
+  };
+
   return (
-    <header className="topbar">
-      <div className="topbar-left">
-        {!isHome && (
-          <button
-            type="button"
-            className="btn btn-ghost btn-sm topbar-nav-btn"
-            onClick={handleBack}
-            aria-label="Go back"
-          >
-            <ArrowLeft size={16} />
-            <span>Back</span>
-          </button>
+    <>
+      <header className="topbar">
+        <div className="topbar-left">
+          {!isHome && (
+            <button
+              type="button"
+              className="btn btn-ghost btn-sm topbar-nav-btn"
+              onClick={handleBack}
+              aria-label="Go back"
+            >
+              <ArrowLeft size={16} />
+              <span>Back</span>
+            </button>
+          )}
+          <Link to={homeTo} className="topbar-brand" title="Go to home">
+            <BrandLogo size={26} />
+            <span className="topbar-brand-text">
+              Home2 <span style={{ fontWeight: 500, opacity: 0.8 }}>· Digi Room Inspect</span>
+            </span>
+          </Link>
+        </div>
+        {user && (
+          <div className="topbar-meta">
+            <span className="topbar-user-name">{user.name}</span>
+            <button
+              type="button"
+              className="btn btn-ghost btn-sm"
+              onClick={() => void handleLogout()}
+              disabled={signingOut}
+              aria-label="Sign out"
+            >
+              <LogOut size={16} />
+              <span className="small">{signingOut ? "Signing out..." : "Sign out"}</span>
+            </button>
+          </div>
         )}
-        <Link to={homeTo} className="topbar-brand" title="Go to home">
-          <BrandLogo size={26} />
-          <span className="topbar-brand-text">
-            Home2 <span style={{ fontWeight: 500, opacity: 0.8 }}>· Digi Room Inspect</span>
-          </span>
-        </Link>
-      </div>
-      {user && (
-        <div className="topbar-meta">
-          <span className="topbar-user-name">{user.name}</span>
-          <button type="button" className="btn btn-ghost btn-sm" onClick={() => logout()} aria-label="Sign out">
-            <LogOut size={16} />
-            <span className="small">Sign out</span>
-          </button>
+      </header>
+      {logoutError && (
+        <div
+          className="banner banner-error row-between"
+          role="alert"
+          style={{ borderRadius: 0, borderLeft: "none", borderRight: "none" }}
+        >
+          <span>Sign-out failed: {logoutError}</span>
+          <div className="row">
+            <button
+              type="button"
+              className="btn btn-sm btn-danger"
+              onClick={() => void handleLogout()}
+              disabled={signingOut}
+            >
+              Retry sign out
+            </button>
+            <button
+              type="button"
+              className="btn btn-sm"
+              onClick={() => setLogoutError(null)}
+            >
+              Dismiss
+            </button>
+          </div>
         </div>
       )}
-    </header>
+    </>
   );
 }
 
@@ -152,8 +233,11 @@ function SupervisorShell() {
 }
 
 function HomeRedirect() {
-  const { user, loading } = useAuth();
+  const { user, loading, error, refresh } = useAuth();
   if (loading) return <div className="auth-page"><LoadingState label="Loading..." /></div>;
+  if (!user && error) {
+    return <SessionCheckError message={error} onRetry={() => void refresh()} />;
+  }
   if (!user) return <Navigate to="/login" replace />;
   return <Navigate to={user.role === "ADMIN" ? "/admin" : "/app"} replace />;
 }
