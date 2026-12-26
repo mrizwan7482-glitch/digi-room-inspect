@@ -136,11 +136,13 @@ PHOTO_RETENTION_DAYS=60
 
 ---
 
-## 6. Preserve Existing SSL Certificate & Transition from Host Nginx to Docker Nginx
+## 6. Build Images & Safely Transition from Host Nginx to Docker Nginx
 
-Host Nginx currently occupies ports `80` and `443`, while Docker Compose `web` needs ports `80` and `443`. Follow this safe migration sequence **without deleting `/etc/letsencrypt`**:
+Host Nginx currently occupies ports `80` and `443`, while Docker Compose `web` needs ports `80` and `443`. Build the Docker images **before** stopping host Nginx so transition downtime is only a few seconds, and **do not delete `/etc/letsencrypt`**:
 
 ```bash
+cd /opt/digi-room-inspect
+
 # 1. Verify existing Let's Encrypt certificate files are intact
 sudo ls -la /etc/letsencrypt/live/digiroominspect.duckdns.org/
 
@@ -151,23 +153,24 @@ sudo tar -czf /root/host-nginx-letsencrypt-backup-$(date +%F).tar.gz /etc/nginx 
 sudo mkdir -p /var/www/certbot
 sudo chmod 755 /var/www/certbot
 
-# 4. Stop and disable host Nginx (do NOT purge /etc/letsencrypt)
+# 4. Validate Compose config and pre-build images while host Nginx is still serving traffic
+docker compose --env-file .env.prod -f infra/compose.prod.yaml config >/dev/null && echo "Compose config OK"
+docker compose --env-file .env.prod -f infra/compose.prod.yaml build api worker web
+
+# 5. Stop and disable host Nginx right before starting Docker services (do NOT purge /etc/letsencrypt)
 sudo systemctl stop nginx
 sudo systemctl disable nginx
 
-# 5. Confirm ports 80 and 443 are now free
+# 6. Confirm ports 80 and 443 are now free
 sudo ss -tulpn | grep -E ':80\b|:443\b' || echo "Ports 80 and 443 are free"
 ```
 
 ---
 
-## 7. Start PostgreSQL & Validate Compose Configuration
+## 7. Start PostgreSQL
 
 ```bash
 cd /opt/digi-room-inspect
-
-# Validate resolved Compose configuration
-docker compose --env-file .env.prod -f infra/compose.prod.yaml config >/dev/null && echo "Compose config OK"
 
 # Start PostgreSQL 17 and wait until healthy
 docker compose --env-file .env.prod -f infra/compose.prod.yaml up -d db
@@ -180,7 +183,6 @@ docker compose --env-file .env.prod -f infra/compose.prod.yaml ps
 
 ```bash
 cd /opt/digi-room-inspect
-docker compose --env-file .env.prod -f infra/compose.prod.yaml build api
 docker compose --env-file .env.prod -f infra/compose.prod.yaml run --rm api alembic upgrade head
 ```
 
@@ -312,29 +314,40 @@ Schedule the backup in **root's crontab** (`sudo crontab -e`) so it has permissi
 30 2 * * * /usr/local/bin/dri-pg-backup.sh
 ```
 
-Verify installation and backup integrity:
+Verify installation, backup integrity, and restore into a separate temporary database:
 
 ```bash
 sudo crontab -l
 sudo /usr/local/bin/dri-pg-backup.sh
 sudo ls -lh /var/backups/digi-room-inspect
 sudo tail -n 20 /var/log/dri-pg-backup.log
+
+# Non-destructive restore verification into a temporary database
+LATEST_DUMP="$(sudo ls -1t /var/backups/digi-room-inspect/dri_*.dump | head -n 1)"
+cd /opt/digi-room-inspect
+docker compose --env-file .env.prod -f infra/compose.prod.yaml exec -T db \
+  sh -c 'psql -U "$POSTGRES_USER" -d postgres -c "DROP DATABASE IF EXISTS dri_restore_test; CREATE DATABASE dri_restore_test;"'
+sudo cat "$LATEST_DUMP" | docker compose --env-file .env.prod -f infra/compose.prod.yaml exec -T db \
+  sh -c 'pg_restore -U "$POSTGRES_USER" -d dri_restore_test --no-owner --no-privileges'
+docker compose --env-file .env.prod -f infra/compose.prod.yaml exec -T db \
+  sh -c 'psql -U "$POSTGRES_USER" -d dri_restore_test -c "SELECT version_num FROM alembic_version;"'
+docker compose --env-file .env.prod -f infra/compose.prod.yaml exec -T db \
+  sh -c 'psql -U "$POSTGRES_USER" -d postgres -c "DROP DATABASE IF EXISTS dri_restore_test;"'
 ```
 
 ---
 
 ## 14. Automatic SSL Certificate Renewal (Webroot + Docker Nginx)
 
-Because the existing certificate was originally issued with Certbot's `nginx` plugin, switch its renewal config to `--webroot` (using `/var/www/certbot`, served on port 80 by Docker Nginx) and reload Docker Nginx on deploy — **without reissuing the live certificate**:
+Because the existing certificate was originally issued with Certbot's `nginx` plugin, clear the `nginx` installer reference and switch its renewal config to `--webroot` (using `/var/www/certbot`, served on port 80 by Docker Nginx), then reload Docker Nginx on deploy — **without reissuing the live certificate**:
 
 ```bash
-# 1. Reconfigure existing cert renewal to use webroot (preserves live cert; tests against staging)
-sudo certbot reconfigure --cert-name digiroominspect.duckdns.org --authenticator webroot --webroot-path /var/www/certbot
-
-# 2. Ensure renewal config does not still reference installer = nginx
+# 1. Inspect renewal config and remove/comment out "installer = nginx" before reconfiguring
 sudo cat /etc/letsencrypt/renewal/digiroominspect.duckdns.org.conf
-# If "installer = nginx" is present, remove or comment out that line:
 sudo sed -i 's/^installer = nginx/# installer = nginx/' /etc/letsencrypt/renewal/digiroominspect.duckdns.org.conf
+
+# 2. Reconfigure existing cert renewal to use webroot (preserves live cert; tests against staging)
+sudo certbot reconfigure --cert-name digiroominspect.duckdns.org --authenticator webroot --webroot-path /var/www/certbot
 
 # 3. Add deploy hook to reload Docker Nginx cleanly (symlinked /etc/letsencrypt is mounted)
 sudo mkdir -p /etc/letsencrypt/renewal-hooks/deploy
