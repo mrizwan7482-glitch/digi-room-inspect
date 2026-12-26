@@ -1,0 +1,7 @@
+{{ inspected }} of {{ due }} due rooms inspected. {{ approved }} approved. {{ correction }} require correction.
+Pending: {{ pending_text }}
+Excluded: {{ excluded_text }}
+{{ submitted_visits }} visits, including {{ reinspections }} reinspection(s).
+
+{{ attachment_sentence }}
+Open the report in Digi Room Inspect: {{ report_url }}

@@ -1,0 +1,45 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>{{ title }} (Summary)</title>
+  <style>
+    @page { size: A4; margin: 16mm; }
+    body { font-family: "Segoe UI", Arial, sans-serif; color: #0f172a; font-size: 10pt; line-height: 1.45; }
+    h1 { font-size: 18pt; margin-bottom: 2mm; }
+    .kpi-grid { display: table; width: 100%; border-collapse: separate; border-spacing: 3mm 0; margin: 5mm -3mm; }
+    .kpi { display: table-cell; border: 1px solid #cbd5e1; padding: 3mm; text-align: center; border-radius: 4px; }
+    .kpi .num { font-size: 18pt; font-weight: 700; display: block; }
+    .notice { background: #f1f5f9; border-left: 4px solid #0f172a; padding: 3mm 4mm; margin: 5mm 0; }
+  </style>
+</head>
+<body>
+  <h1>{{ property.name }} ({{ property.code }})</h1>
+  <p>Summary inspection report · <strong>{{ scope_label }}</strong> · {{ property.timezone }}</p>
+  <p style="font-size:8.5pt;color:#64748b;">Report ID: {{ report_id }} · Generated {{ generated_at_local }}</p>
+
+  <div class="kpi-grid">
+    <div class="kpi"><span class="num">{{ totals.due }}</span>Due</div>
+    <div class="kpi"><span class="num">{{ totals.inspected }}</span>Inspected</div>
+    <div class="kpi"><span class="num">{{ totals.approved }}</span>Approved</div>
+    <div class="kpi"><span class="num">{{ totals.requires_correction }}</span>Correction</div>
+    <div class="kpi"><span class="num">{{ totals.pending }}</span>Pending</div>
+    <div class="kpi"><span class="num">{{ totals.excluded }}</span>Excluded</div>
+  </div>
+
+  <p>Total submitted visits: <strong>{{ totals.submitted_visits }}</strong> · Open issues at cutoff: <strong>{{ totals.open_issues }}</strong></p>
+
+  {% if pending_rooms %}
+    <p><strong>Pending rooms:</strong> {{ pending_rooms | join(', ') }}</p>
+  {% endif %}
+  {% if excluded_rooms %}
+    <p><strong>Excluded rooms:</strong> {% for ex in excluded_rooms %}{{ ex.number }} ({{ ex.reason or 'excluded' }}){% if not loop.last %}, {% endif %}{% endfor %}</p>
+  {% endif %}
+
+  <div class="notice">
+    The full room-by-room illustrated PDF exceeded the email attachment limit.
+    Sign in to Digi Room Inspect to download the complete report:
+    <br /><strong>{{ app_report_url }}</strong>
+  </div>
+</body>
+</html>

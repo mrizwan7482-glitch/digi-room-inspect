@@ -1,0 +1,16 @@
+<!doctype html>
+<html lang="en">
+<body style="font-family:Arial,sans-serif;color:#0f172a;line-height:1.5;">
+  <h2 style="margin-bottom:4px;">{{ property_name }} — Daily room inspection</h2>
+  <p style="color:#475569;margin-top:0;">{{ display_date }}</p>
+  <p><strong>{{ inspected }}</strong> of <strong>{{ due }}</strong> due rooms inspected.
+     <strong>{{ approved }}</strong> approved.
+     <strong>{{ correction }}</strong> require correction.</p>
+  <p><strong>Pending:</strong> {{ pending_text }}<br />
+     <strong>Excluded:</strong> {{ excluded_text }}<br />
+     <strong>Visits:</strong> {{ submitted_visits }} (including {{ reinspections }} reinspection(s))</p>
+  <p>{{ attachment_sentence }}</p>
+  <p><a href="{{ report_url }}" style="display:inline-block;background:#0f172a;color:#ffffff;padding:10px 16px;text-decoration:none;border-radius:4px;">Open report in Digi Room Inspect</a></p>
+  <p style="font-size:12px;color:#64748b;">Report reference: {{ report_id }}</p>
+</body>
+</html>

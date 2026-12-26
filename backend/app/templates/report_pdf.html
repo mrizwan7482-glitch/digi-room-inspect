@@ -1,0 +1,301 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>{{ title }}</title>
+  <style>
+    @page {
+      size: A4;
+      margin: 14mm 12mm 16mm 12mm;
+      @bottom-left {
+        content: "Report {{ report_id }} · {{ property.code }}";
+        font-family: "Segoe UI", Arial, sans-serif;
+        font-size: 7.5pt;
+        color: #64748b;
+      }
+      @bottom-right {
+        content: "Page " counter(page) " of " counter(pages);
+        font-family: "Segoe UI", Arial, sans-serif;
+        font-size: 7.5pt;
+        color: #64748b;
+      }
+    }
+    * { box-sizing: border-box; }
+    body {
+      font-family: "Segoe UI", "Noto Sans", Arial, sans-serif;
+      color: #0f172a;
+      font-size: 9pt;
+      line-height: 1.38;
+      margin: 0;
+    }
+    h1 { font-size: 16pt; margin: 0 0 2mm 0; color: #0f172a; }
+    h2 { font-size: 11.5pt; margin: 5mm 0 2mm 0; color: #1e293b; border-bottom: 1.5px solid #cbd5e1; padding-bottom: 1mm; }
+    h3 { font-size: 9.5pt; margin: 3mm 0 1.5mm 0; color: #334155; }
+    .meta-grid { display: table; width: 100%; border-collapse: collapse; margin-bottom: 4mm; background: #f8fafc; border: 1px solid #e2e8f0; }
+    .meta-row { display: table-row; }
+    .meta-cell { display: table-cell; padding: 2mm 3mm; border-right: 1px solid #e2e8f0; font-size: 8.2pt; }
+    .meta-cell:last-child { border-right: none; }
+    .label { color: #64748b; font-size: 7pt; text-transform: uppercase; letter-spacing: 0.04em; display: block; }
+    .kpi-grid { display: table; width: 100%; border-collapse: separate; border-spacing: 2mm 0; margin: 3mm -2mm 4mm -2mm; }
+    .kpi { display: table-cell; border: 1px solid #cbd5e1; border-radius: 3px; padding: 2.5mm 3mm; text-align: center; background: #ffffff; }
+    .kpi .num { font-size: 16pt; font-weight: 700; display: block; color: #0f172a; }
+    .kpi.ok .num { color: #15803d; }
+    .kpi.warn .num { color: #b91c1c; }
+    .kpi.muted .num { color: #475569; }
+    .kpi .lbl { font-size: 7.2pt; text-transform: uppercase; color: #64748b; }
+    table.data { width: 100%; border-collapse: collapse; font-size: 8pt; margin-bottom: 3mm; }
+    table.data thead { display: table-header-group; }
+    table.data th { background: #1e293b; color: #ffffff; text-align: left; padding: 1.8mm 2mm; font-weight: 600; }
+    table.data td { border-bottom: 1px solid #e2e8f0; padding: 1.6mm 2mm; vertical-align: top; word-break: break-word; }
+    table.data tr { page-break-inside: avoid; }
+    .badge { display: inline-block; padding: 0.6mm 2mm; border-radius: 3px; font-size: 7pt; font-weight: 700; text-transform: uppercase; white-space: nowrap; }
+    .b-approved { background: #dcfce7; color: #166534; }
+    .b-correction { background: #fee2e2; color: #991b1b; }
+    .b-pending { background: #fef9c3; color: #854d0e; }
+    .b-excluded { background: #e2e8f0; color: #334155; }
+    .b-pass { background: #dcfce7; color: #166534; }
+    .b-fail { background: #fee2e2; color: #991b1b; }
+    .b-na { background: #e2e8f0; color: #475569; }
+    .notice { background: #f1f5f9; border-left: 3px solid #334155; padding: 2.5mm 3mm; margin: 3mm 0; font-size: 8.5pt; }
+    .page-break { page-break-before: always; }
+    .visit-card { border: 1px solid #cbd5e1; border-radius: 3px; padding: 3mm; margin-bottom: 5mm; page-break-before: always; }
+    .visit-card.first-visit { page-break-before: auto; }
+    .visit-header { display: flex; justify-content: space-between; align-items: baseline; border-bottom: 1px solid #e2e8f0; padding-bottom: 1.8mm; margin-bottom: 2.5mm; }
+    .photo-grid { display: flex; flex-wrap: wrap; gap: 3mm; margin-top: 2.5mm; page-break-inside: avoid; }
+    .photo-item { width: 48%; border: 1px solid #e2e8f0; border-radius: 2px; padding: 1.5mm; background: #ffffff; page-break-inside: avoid; }
+    .photo-item img { width: 100%; height: 48mm; object-fit: contain; background: #f8fafc; display: block; }
+    .photo-caption { font-size: 7.2pt; color: #475569; margin-top: 1mm; }
+    .remarks-box { background: #f8fafc; border: 1px solid #e2e8f0; padding: 2mm 2.5mm; margin: 2mm 0; font-size: 8.2pt; white-space: pre-wrap; word-break: break-word; }
+    .revision-note { background: #fffbeb; border: 1px solid #fcd34d; padding: 2mm 3mm; margin-bottom: 3mm; font-size: 8pt; }
+    a.room-link { color: #0f172a; text-decoration: underline; text-decoration-color: #94a3b8; }
+    a.back-link { font-size: 7.5pt; color: #475569; text-decoration: none; }
+  </style>
+</head>
+<body>
+  <header id="index-top" style="display:flex;align-items:center;gap:3.5mm;margin-bottom:2mm;">
+    <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="38" height="38" fill="none" style="flex-shrink:0;">
+      <rect x="2" y="2" width="60" height="60" rx="14" fill="#ea580c" stroke="#fbbf24" stroke-width="1.8" />
+      <path d="M12 27 L32 11 L52 27" stroke="#fbbf24" stroke-width="4" stroke-linecap="round" stroke-linejoin="round" />
+      <path d="M26.5 25 L30.5 29 L38.5 20.5" stroke="#fef08a" stroke-width="3.2" stroke-linecap="round" stroke-linejoin="round" />
+      <text x="32" y="49" text-anchor="middle" font-family="Segoe UI, Arial, sans-serif" font-weight="800" font-size="15.5" letter-spacing="-0.4" fill="#ffffff">Home2</text>
+    </svg>
+    <div>
+      <h1 style="margin:0 0 1mm 0;">{{ property.name }} ({{ property.code }})</h1>
+      <div style="color:#475569;font-size:9pt;">
+        {% if kind == 'DAILY' %}
+          Home2 · Daily Room Inspection Report · Work date: <strong>{{ scope_label }}</strong>
+        {% else %}
+          Home2 · End-of-Shift Room Inspection Report · Shift window: <strong>{{ scope_label }}</strong>
+        {% endif %}
+      </div>
+    </div>
+  </header>
+
+  {% if revision_reason %}
+    <div class="revision-note"><strong>Revision {{ revision }} note:</strong> {{ revision_reason }}</div>
+  {% endif %}
+
+  <div class="meta-grid">
+    <div class="meta-row">
+      <div class="meta-cell"><span class="label">Property / Kind</span>{{ property.name }} · {{ property.kind }}</div>
+      <div class="meta-cell"><span class="label">Time zone</span>{{ property.timezone }}</div>
+      <div class="meta-cell"><span class="label">Supervisor(s)</span>{{ supervisors | join(', ') if supervisors else '—' }}</div>
+      <div class="meta-cell"><span class="label">Generated</span>{{ generated_at_local }}</div>
+    </div>
+    <div class="meta-row">
+      <div class="meta-cell"><span class="label">Report ID</span>{{ report_id }}</div>
+      <div class="meta-cell"><span class="label">Submitted visits</span>{{ totals.submitted_visits }}</div>
+      <div class="meta-cell"><span class="label">Open issues at cutoff</span>{{ totals.open_issues }}</div>
+    </div>
+  </div>
+
+  <div class="kpi-grid">
+    {% if kind == 'DAILY' %}
+      <div class="kpi"><span class="num">{{ totals.due }}</span><span class="lbl">Due rooms</span></div>
+      <div class="kpi"><span class="num">{{ totals.inspected }}</span><span class="lbl">Inspected</span></div>
+      <div class="kpi ok"><span class="num">{{ totals.approved }}</span><span class="lbl">Approved</span></div>
+      <div class="kpi warn"><span class="num">{{ totals.requires_correction }}</span><span class="lbl">Correction</span></div>
+      <div class="kpi muted"><span class="num">{{ totals.pending }}</span><span class="lbl">Pending</span></div>
+      <div class="kpi muted"><span class="num">{{ totals.excluded }}</span><span class="lbl">Excluded</span></div>
+    {% else %}
+      <div class="kpi"><span class="num">{{ totals.distinct_rooms }}</span><span class="lbl">Rooms visited</span></div>
+      <div class="kpi ok"><span class="num">{{ totals.approved }}</span><span class="lbl">Approved</span></div>
+      <div class="kpi warn"><span class="num">{{ totals.requires_correction }}</span><span class="lbl">Correction</span></div>
+      <div class="kpi muted"><span class="num">{{ totals.submitted_visits }}</span><span class="lbl">Total attempts</span></div>
+    {% endif %}
+  </div>
+
+  {% if kind == 'DAILY' and totals.due == 0 %}
+    <div class="notice">No rooms were due for this date. Excluded units are listed below.</div>
+  {% elif totals.submitted_visits == 0 %}
+    <div class="notice">No inspections recorded for this period.</div>
+  {% endif %}
+
+  <h2>Room summary &amp; index</h2>
+  <table class="data">
+    <thead>
+      <tr>
+        <th>Room</th>
+        <th>Floor</th>
+        <th>Type</th>
+        <th>Latest status</th>
+        <th>Supervisor</th>
+        <th>Time ({{ property.timezone }})</th>
+        <th>Failed</th>
+        <th>Notes / Recheck</th>
+      </tr>
+    </thead>
+    <tbody>
+      {% for r in rooms %}
+        <tr>
+          <td>
+            {% if r.latest_visit_id %}
+              <a class="room-link" href="#visit-{{ r.latest_visit_id }}"><strong>{{ r.number }}</strong></a>
+            {% else %}
+              <strong>{{ r.number }}</strong>
+            {% endif %}
+          </td>
+          <td>{% if r.wing %}{{ r.wing }} · {% endif %}{{ r.floor }}</td>
+          <td>{{ r.room_type_label }}</td>
+          <td>
+            {% if r.status == 'APPROVED' %}
+              <span class="badge b-approved">Check-in ready</span>
+            {% elif r.status == 'REQUIRES_CORRECTION' %}
+              <span class="badge b-correction">With corrections</span>
+            {% elif r.status == 'EXCLUDED' %}
+              <span class="badge b-excluded">Excluded</span>
+            {% else %}
+              <span class="badge b-pending">Pending</span>
+            {% endif %}
+          </td>
+          <td>{{ r.supervisor or '—' }}</td>
+          <td>{{ r.submitted_at_local or '—' }}</td>
+          <td>{{ r.failed_count if r.failed_count is not none else '—' }}</td>
+          <td>
+            {% if r.recheck_count and r.recheck_count > 1 %}<em>{{ r.recheck_count }} visits</em> · {% endif %}
+            {{ r.short_note or '—' }}
+          </td>
+        </tr>
+      {% else %}
+        <tr><td colspan="8">No rooms in scope.</td></tr>
+      {% endfor %}
+    </tbody>
+  </table>
+
+  {% if pending_rooms %}
+    <h3>Pending rooms ({{ pending_rooms | length }})</h3>
+    <p style="font-size:8.2pt;margin:0 0 2mm 0;">{{ pending_rooms | join(', ') }}</p>
+  {% endif %}
+
+  {% if excluded_rooms %}
+    <h3>Excluded rooms ({{ excluded_rooms | length }})</h3>
+    <table class="data">
+      <thead><tr><th>Room</th><th>Reason</th><th>Recorded by</th></tr></thead>
+      <tbody>
+        {% for ex in excluded_rooms %}
+          <tr><td>{{ ex.number }}</td><td>{{ ex.reason or '—' }}</td><td>{{ ex.excluded_by or '—' }}</td></tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  {% endif %}
+
+  {% if visits %}
+    <div class="page-break"></div>
+    <h2 style="margin-top:0;">Room-by-room inspection details ({{ visits | length }})</h2>
+    {% for v in visits %}
+      <section id="visit-{{ v.id }}" class="visit-card {{ 'first-visit' if loop.first else '' }}">
+        <div class="visit-header">
+          <div>
+            <strong style="font-size:11pt;">Room {{ v.room_number }}</strong>
+            <span style="color:#475569;"> · {{ v.room_type_label }} · Ref {{ v.reference }}</span>
+            {% if v.parent_reference %}
+              <div style="font-size:7.6pt;color:#64748b;">Recheck following visit {{ v.parent_reference }}</div>
+            {% endif %}
+          </div>
+          <div style="text-align:right;">
+            {% if v.outcome == 'APPROVED' %}
+              <span class="badge b-approved">Check-in ready</span>
+            {% else %}
+              <span class="badge b-correction">With corrections</span>
+            {% endif %}
+            <div style="font-size:7.5pt;color:#475569;margin-top:0.8mm;">
+              {{ v.supervisor }} · {{ v.submitted_at_local }} · <a class="back-link" href="#index-top">↑ Index</a>
+            </div>
+          </div>
+        </div>
+
+        {% if v.remarks %}
+          <div class="remarks-box"><strong>Overall remarks:</strong> {{ v.remarks }}</div>
+        {% endif %}
+
+        <table class="data">
+          <thead>
+            <tr><th style="width:18%;">Area</th><th style="width:40%;">Check</th><th style="width:10%;">Result</th><th style="width:32%;">Note</th></tr>
+          </thead>
+          <tbody>
+            {% for ans in v.answers %}
+              <tr>
+                <td>{{ ans.group }}</td>
+                <td>{{ ans.label }}</td>
+                <td>
+                  {% if ans.result == 'PASS' %}<span class="badge b-pass">Pass</span>
+                  {% elif ans.result == 'FAIL' %}<span class="badge b-fail">Fail</span>
+                  {% else %}<span class="badge b-na">N/A</span>{% endif %}
+                </td>
+                <td>{{ ans.note or '' }}</td>
+              </tr>
+            {% endfor %}
+          </tbody>
+        </table>
+
+        {% if v.photos %}
+          <h3>Photographic evidence ({{ v.photos | length }})</h3>
+          <div class="photo-grid">
+            {% for p in v.photos %}
+              <div class="photo-item">
+                <img src="data:image/jpeg;base64,{{ p.data_b64 }}" alt="{{ p.view_code }}" />
+                <div class="photo-caption">
+                  <strong>{{ p.view_code }}</strong> · {{ p.width }}×{{ p.height }} · Received {{ p.received_at_local }}
+                </div>
+              </div>
+            {% endfor %}
+          </div>
+        {% else %}
+          <p style="font-size:7.8pt;color:#64748b;margin:2mm 0 0 0;">No photos attached.</p>
+        {% endif %}
+      </section>
+    {% endfor %}
+  {% endif %}
+
+  {% if open_issues %}
+    <div class="page-break"></div>
+    <h2 style="margin-top:0;">Open corrections at cutoff ({{ open_issues | length }})</h2>
+    <table class="data">
+      <thead>
+        <tr>
+          <th>Room</th>
+          <th>Opened</th>
+          <th>Age (hrs)</th>
+          <th>Supervisor</th>
+          <th>Failed items & action notes</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for iss in open_issues %}
+          <tr>
+            <td><strong>{{ iss.room_number }}</strong></td>
+            <td>{{ iss.opened_at_local }}</td>
+            <td>{{ iss.age_hours }}</td>
+            <td>{{ iss.supervisor }}</td>
+            <td>
+              {% for f in iss.failed_notes %}
+                <div><strong>{{ f.item_key }}:</strong> {{ f.note }}</div>
+              {% endfor %}
+            </td>
+          </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  {% endif %}
+</body>
+</html>

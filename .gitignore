@@ -221,3 +221,19 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# Digi Room Inspect local state
+.env.*
+!.env.example
+!.env.prod.example
+.data/
+backend/.venv/
+backend/htmlcov/
+frontend/node_modules/
+frontend/dist/
+*.tsbuildinfo
+frontend/playwright-report/
+frontend/test-results/
+exports/
+uploads/
+
