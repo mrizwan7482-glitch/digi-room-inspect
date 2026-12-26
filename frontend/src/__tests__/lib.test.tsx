@@ -98,7 +98,7 @@ describe("api client", () => {
     });
   });
 
-  it("maps network failures and clears timeout without cancelling body on success", async () => {
+  it("maps network failures and clears timeout without cancelling body on normal stream completion", async () => {
     vi.stubGlobal("fetch", vi.fn().mockRejectedValueOnce(new TypeError("Failed to fetch")));
     await expect(apiFetch("/auth/me")).rejects.toMatchObject({
       status: 0,
@@ -107,18 +107,30 @@ describe("api client", () => {
 
     vi.useFakeTimers();
     const clearSpy = vi.spyOn(globalThis, "clearTimeout");
-    const cancelSpy = vi.fn().mockResolvedValue(undefined);
-    const okResponse = {
-      ok: true,
-      status: 200,
-      body: { cancel: cancelSpy },
-      text: () => Promise.resolve(JSON.stringify({ status: "ok" })),
-    } as unknown as Response;
-    vi.stubGlobal("fetch", vi.fn().mockResolvedValueOnce(okResponse));
+    let streamCancelled = false;
+    const okStream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(new TextEncoder().encode('{"status":'));
+        controller.enqueue(new TextEncoder().encode('"ok"}'));
+        controller.close();
+      },
+      cancel() {
+        streamCancelled = true;
+      },
+    });
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockResolvedValueOnce(
+        new Response(okStream, {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        }),
+      ),
+    );
     const result = await apiFetch<{ status: string }>("/health/live", { timeoutMs: 500 });
     expect(result).toEqual({ status: "ok" });
     expect(clearSpy).toHaveBeenCalled();
-    expect(cancelSpy).not.toHaveBeenCalled();
+    expect(streamCancelled).toBe(false);
   });
 
   it("times out while waiting for response headers", async () => {
@@ -144,23 +156,26 @@ describe("api client", () => {
     await expectation;
   });
 
-  it("times out and cancels response body stream while reading a stalled body", async () => {
+  it("times out and cancels a real ReadableStream response body", async () => {
     vi.useFakeTimers();
-    let rejectText!: (err: unknown) => void;
-    const cancelSpy = vi.fn().mockImplementation(() => {
-      rejectText(new Error("Stream cancelled"));
-      return Promise.resolve();
+    let streamCancelled = false;
+    const stalledStream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(new TextEncoder().encode('{"partial":'));
+      },
+      cancel() {
+        streamCancelled = true;
+      },
     });
-    const stalledResponse = {
-      ok: true,
-      status: 200,
-      body: { cancel: cancelSpy },
-      text: () =>
-        new Promise<string>((_resolve, reject) => {
-          rejectText = reject;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockResolvedValueOnce(
+        new Response(stalledStream, {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
         }),
-    } as unknown as Response;
-    vi.stubGlobal("fetch", vi.fn().mockResolvedValueOnce(stalledResponse));
+      ),
+    );
 
     const pending = apiFetch("/reports", { timeoutMs: 250 });
     const expectation = expect(pending).rejects.toMatchObject({
@@ -169,10 +184,10 @@ describe("api client", () => {
     });
     await vi.advanceTimersByTimeAsync(250);
     await expectation;
-    expect(cancelSpy).toHaveBeenCalledTimes(1);
+    expect(streamCancelled).toBe(true);
   });
 
-  it("supports external AbortSignal cancellation during fetch and body read", async () => {
+  it("supports external AbortSignal cancellation during fetch and real ReadableStream read", async () => {
     const external = new AbortController();
     vi.stubGlobal(
       "fetch",
@@ -194,14 +209,24 @@ describe("api client", () => {
     });
 
     const externalBody = new AbortController();
-    const cancelSpy = vi.fn().mockResolvedValue(undefined);
-    const stalledBodyResponse = {
-      ok: true,
-      status: 200,
-      body: { cancel: cancelSpy },
-      text: () => new Promise<string>(() => {}),
-    } as unknown as Response;
-    vi.stubGlobal("fetch", vi.fn().mockResolvedValueOnce(stalledBodyResponse));
+    let streamCancelled = false;
+    const stalledBodyStream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(new TextEncoder().encode('{"partial":'));
+      },
+      cancel() {
+        streamCancelled = true;
+      },
+    });
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockResolvedValueOnce(
+        new Response(stalledBodyStream, {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        }),
+      ),
+    );
 
     const bodyPending = apiFetch("/reports", { signal: externalBody.signal, timeoutMs: 10_000 });
     await Promise.resolve();
@@ -210,7 +235,7 @@ describe("api client", () => {
       status: 0,
       code: "REQUEST_ABORTED",
     });
-    expect(cancelSpy).toHaveBeenCalledTimes(1);
+    expect(streamCancelled).toBe(true);
   });
 });
 
@@ -254,7 +279,7 @@ describe("AuthProvider", () => {
     setCsrfToken(null);
   });
 
-  it("distinguishes 401 unauthenticated from 5xx/network refresh errors", async () => {
+  it("distinguishes 401 unauthenticated from 403/5xx/network refresh errors", async () => {
     const fetchMock = vi
       .fn()
       // Initial mount: 503 outage -> error shown, NOT treated as clean logged-out
@@ -273,6 +298,8 @@ describe("AuthProvider", () => {
           csrf_token: "tok-1",
         }),
       )
+      // 403 response is treated as an error, NOT an unauthenticated session
+      .mockResolvedValueOnce(jsonResponse({ code: "FORBIDDEN", message: "Proxy blocked" }, 403))
       // Subsequent transient network error on refresh preserves authenticated user
       .mockRejectedValueOnce(new TypeError("Network down"))
       // Subsequent 401 clears user & CSRF token cleanly
@@ -289,6 +316,13 @@ describe("AuthProvider", () => {
     });
     await waitFor(() => expect(screen.getByTestId("user")).toHaveTextContent("admin@home2.test:ADMIN"));
     expect(screen.getByTestId("error")).toHaveTextContent("none");
+    expect(getCsrfToken()).toBe("tok-1");
+
+    await act(async () => {
+      screen.getByText("refresh").click();
+    });
+    await waitFor(() => expect(screen.getByTestId("error")).toHaveTextContent("Proxy blocked"));
+    expect(screen.getByTestId("user")).toHaveTextContent("admin@home2.test:ADMIN");
     expect(getCsrfToken()).toBe("tok-1");
 
     await act(async () => {

@@ -45,20 +45,75 @@ function mapFetchFailure(
   return new ApiError(fallbackStatus, "NETWORK_ERROR", networkMessage);
 }
 
-function cancelResponseBody(res: Response): void {
-  const body = res.body as { cancel?: () => Promise<void> } | null | undefined;
-  if (body && typeof body.cancel === "function") {
+function cancelUnlockedBody(res: Response): void {
+  const body = res.body as { locked?: boolean; cancel?: () => Promise<void> } | null | undefined;
+  if (body && !body.locked && typeof body.cancel === "function") {
     void Promise.resolve(body.cancel()).catch(() => {});
+  }
+}
+
+async function readStreamText(body: ReadableStream<Uint8Array>, signal: AbortSignal): Promise<string> {
+  const reader = body.getReader();
+  const decoder = new TextDecoder();
+  let aborted = false;
+  let onAbort: (() => void) | undefined;
+
+  const abortPromise = new Promise<never>((_resolve, reject) => {
+    onAbort = () => {
+      aborted = true;
+      void reader.cancel(new DOMException("The operation was aborted.", "AbortError")).catch(() => {});
+      reject(new DOMException("The operation was aborted.", "AbortError"));
+    };
+    if (signal.aborted) {
+      onAbort();
+    } else {
+      signal.addEventListener("abort", onAbort, { once: true });
+    }
+  });
+  // Suppress unhandled rejection if stream completes synchronously before abortPromise is awaited
+  abortPromise.catch(() => {});
+
+  try {
+    let result = "";
+    while (true) {
+      const readPromise = reader.read();
+      readPromise.catch(() => {});
+      const chunk = await Promise.race([readPromise, abortPromise]);
+      if (aborted || signal.aborted) {
+        throw new DOMException("The operation was aborted.", "AbortError");
+      }
+      if (chunk.done) {
+        result += decoder.decode();
+        return result;
+      }
+      if (chunk.value) {
+        result += decoder.decode(chunk.value, { stream: true });
+      }
+    }
+  } finally {
+    if (onAbort) {
+      signal.removeEventListener("abort", onAbort);
+    }
+    try {
+      reader.releaseLock();
+    } catch {
+      // Ignore if stream is already closed or cancelled
+    }
   }
 }
 
 async function readResponseText(res: Response, signal: AbortSignal): Promise<string> {
   if (signal.aborted) {
-    cancelResponseBody(res);
+    cancelUnlockedBody(res);
     throw new DOMException("The operation was aborted.", "AbortError");
   }
+
+  const body = res.body as ReadableStream<Uint8Array> | null | undefined;
+  if (body && typeof body.getReader === "function" && typeof TextDecoder !== "undefined") {
+    return readStreamText(body, signal);
+  }
+
   const textPromise = res.text();
-  // Prevent unhandled rejection if res.text() rejects after abort cancels the stream
   textPromise.catch(() => {});
 
   let onAbort: (() => void) | undefined;
@@ -67,7 +122,7 @@ async function readResponseText(res: Response, signal: AbortSignal): Promise<str
       textPromise,
       new Promise<never>((_resolve, reject) => {
         onAbort = () => {
-          cancelResponseBody(res);
+          cancelUnlockedBody(res);
           reject(new DOMException("The operation was aborted.", "AbortError"));
         };
         signal.addEventListener("abort", onAbort, { once: true });
