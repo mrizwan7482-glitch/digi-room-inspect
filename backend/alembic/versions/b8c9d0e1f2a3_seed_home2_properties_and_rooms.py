@@ -87,6 +87,28 @@ def upgrade() -> None:
     }
     rt_by_id = {rt["id"]: rt for rt in rt_by_code.values()}
 
+    expected_by_code = {rt["code"]: dict(rt["feature_defaults"]) for rt in SEED_ROOM_TYPES}
+    required_codes = set(expected_by_code.keys()) | {
+        rt_code
+        for groups in PROPERTY_ROOM_SEED.values()
+        for rt_code, _entries in groups
+    }
+    for rt_code in sorted(required_codes):
+        if rt_code not in rt_by_code:
+            raise RuntimeError(f"Required room type '{rt_code}' is missing from room_types.")
+        expected_defaults = expected_by_code.get(rt_code)
+        if expected_defaults is None:
+            raise RuntimeError(
+                f"Room type '{rt_code}' is referenced by PROPERTY_ROOM_SEED "
+                "but missing from SEED_ROOM_TYPES."
+            )
+        actual_defaults = dict(rt_by_code[rt_code]["feature_defaults"])
+        if actual_defaults != expected_defaults:
+            raise RuntimeError(
+                f"Room type '{rt_code}' has incompatible feature_defaults: "
+                f"expected {expected_defaults!r}, found {actual_defaults!r}."
+            )
+
     checklist_json = json.dumps(default_checklist_definition())
 
     # 2. Idempotently ensure properties, versions, initial checklists, rooms, and today's roster
