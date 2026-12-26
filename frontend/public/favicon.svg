@@ -1,0 +1,21 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" fill="none">
+  <defs>
+    <linearGradient id="h2bg" x1="0" y1="0" x2="64" y2="64" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#f97316" />
+      <stop offset="55%" stop-color="#ea580c" />
+      <stop offset="100%" stop-color="#c2410c" />
+    </linearGradient>
+    <linearGradient id="h2gold" x1="12" y1="10" x2="52" y2="30" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#fef08a" />
+      <stop offset="55%" stop-color="#fbbf24" />
+      <stop offset="100%" stop-color="#f59e0b" />
+    </linearGradient>
+  </defs>
+  <rect x="2" y="2" width="60" height="60" rx="14" fill="url(#h2bg)" stroke="#fbbf24" stroke-width="1.8" />
+  <!-- Golden Roofline -->
+  <path d="M12 27 L32 11 L52 27" stroke="url(#h2gold)" stroke-width="4" stroke-linecap="round" stroke-linejoin="round" />
+  <!-- Crisp check mark nested under the roof -->
+  <path d="M26.5 25 L30.5 29 L38.5 20.5" stroke="#fef08a" stroke-width="3.2" stroke-linecap="round" stroke-linejoin="round" />
+  <!-- Full brand name: Home2 -->
+  <text x="32" y="49" text-anchor="middle" font-family="Segoe UI, system-ui, -apple-system, Arial, sans-serif" font-weight="800" font-size="15.5" letter-spacing="-0.4" fill="#ffffff">Home2</text>
+</svg>

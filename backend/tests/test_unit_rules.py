@@ -1,0 +1,98 @@
+from __future__ import annotations
+
+import pytest
+
+from app.services.checklist import (
+    decide,
+    default_checklist_definition,
+    expand_checklist,
+    validate_photo_views,
+)
+from app.services.images import process_uploaded_photo
+from tests.conftest import make_synthetic_jpeg
+
+
+def test_decide_function_rules():
+    assert decide(["PASS", "PASS", "NA"], 2) == "APPROVED"
+    assert decide(["PASS", "FAIL"], 3) == "REQUIRES_CORRECTION"
+    with pytest.raises(ValueError):
+        decide([], 3)
+    with pytest.raises(ValueError):
+        decide(["NA", "NA"], 3)
+    with pytest.raises(ValueError):
+        decide(["PASS", "UNKNOWN"], 3)
+    with pytest.raises(ValueError):
+        decide(["PASS"], 1)
+    with pytest.raises(ValueError):
+        decide(["PASS"], 26)
+
+
+def test_expand_3bhk_3bath_no_balcony():
+    defn = default_checklist_definition()
+    exp = expand_checklist(
+        defn,
+        {"bedrooms": 3, "bathrooms": 3, "living_area": True, "kitchen": True, "balcony": False},
+        "BHK3",
+        1,
+    )
+    keys = [it["item_key"] for it in exp["items"]]
+    assert "bed.1.condition" in keys and "bed.2.condition" in keys and "bed.3.condition" in keys
+    assert "bed.4.condition" not in keys
+    assert "bath.1.condition" in keys and "bath.2.condition" in keys and "bath.3.condition" in keys
+    assert "living.hall" in keys
+    assert "kitchen.cleanliness" in keys
+    assert not any(k.startswith("balcony.") for k in keys)
+
+    # With balcony enabled, balcony check appears
+    exp_balcony = expand_checklist(
+        defn,
+        {"bedrooms": 1, "bathrooms": 1, "living_area": True, "kitchen": True, "balcony": True},
+        "BHK1",
+        1,
+    )
+    b_keys = [it["item_key"] for it in exp_balcony["items"]]
+    assert "balcony.condition" in b_keys
+    assert "apartment.laundry_iron" in b_keys
+    assert "room.painting" in b_keys
+    assert b_keys.index("room.painting") < b_keys.index("final.readiness")
+    assert len(b_keys) == 17
+
+    exp_studio = expand_checklist(
+        defn,
+        {"bedrooms": 1, "bathrooms": 1, "living_area": False, "kitchen": True, "balcony": False},
+        "STUDIO",
+        1,
+    )
+    studio_keys = [it["item_key"] for it in exp_studio["items"]]
+    assert "kitchen.appliances" in studio_keys
+    assert "apartment.laundry_iron" not in studio_keys
+
+
+def test_photo_view_policy():
+    # Studio with kitchen requires BEDROOM, BATHROOM, KITCHEN
+    missing = validate_photo_views(["BEDROOM", "BATHROOM"], {"kitchen": True, "living_area": False}, "STUDIO")
+    assert any("Kitchen" in m for m in missing)
+    assert validate_photo_views(["BEDROOM", "BATHROOM", "KITCHEN"], {"kitchen": True, "living_area": False}, "STUDIO") == []
+
+    # Deluxe room requires BEDROOM, BATHROOM on all-pass
+    assert validate_photo_views(["BEDROOM", "BATHROOM"], {"kitchen": False, "living_area": False}, "DELUXE") == []
+    # Photos are non-mandatory when checklist has failures
+    assert validate_photo_views([], {"kitchen": True, "living_area": True}, "BHK2", has_fail=True) == []
+
+
+def test_image_processing_strips_and_thumbs():
+    raw = make_synthetic_jpeg("Bedroom", (40, 100, 160), width=1800, height=1200)
+    processed = process_uploaded_photo(raw, "image/jpeg")
+    assert max(processed.width, processed.height) == 1600
+    assert len(processed.full_bytes) > 0
+    assert len(processed.thumb_bytes) > 0
+    assert len(processed.digest) == 64
+
+    # Watermarking preserves the pre-watermark duplicate digest while changing rendered pixels
+    stamped = process_uploaded_photo(
+        raw,
+        "image/jpeg",
+        watermark_text="HARBOUR · Room 101 · BEDROOM · 19 Dec 2026 03:52:00 PM IST · rizwan",
+    )
+    assert stamped.digest == processed.digest
+    assert stamped.full_bytes != processed.full_bytes

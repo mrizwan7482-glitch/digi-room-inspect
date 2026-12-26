@@ -1,0 +1,864 @@
+from __future__ import annotations
+
+import uuid
+from datetime import UTC, datetime
+
+import pytest
+from sqlalchemy import text
+from sqlalchemy.exc import DBAPIError
+
+from app.core.clock import set_clock_override
+from app.models import ReportRecipient
+from app.worker import run_worker_tick
+from tests.conftest import login_client, make_synthetic_jpeg, seed_user
+
+
+def _setup_basic_property(db_session, make_client):
+    admin = seed_user(db_session, name="Admin", email_addr="admin@example.test", password="AdminPassword123!", role="ADMIN")
+    sup1 = seed_user(db_session, name="Sup1", email_addr="sup1@example.test", password="SupPassword123!", role="SUPERVISOR")
+    sup2 = seed_user(db_session, name="Sup2", email_addr="sup2@example.test", password="SupPassword123!", role="SUPERVISOR")
+
+    ac = make_client()
+    _, ac_csrf = login_client(ac, "admin@example.test", "AdminPassword123!")
+    rt_map = {rt["code"]: rt["id"] for rt in ac.get("/api/v1/room-types").json()["items"]}
+    prop = ac.post(
+        "/api/v1/properties",
+        headers={"X-CSRF-Token": ac_csrf},
+        json={"code": "TEST", "name": "Test Inn", "kind": "HOTEL", "timezone": "Asia/Kolkata", "send_at_local": "00:05"},
+    ).json()["property"]
+    ac.put(f"/api/v1/properties/{prop['id']}/recipients", headers={"X-CSRF-Token": ac_csrf}, json={"admin_user_ids": [str(admin.id)]})
+    ac.patch(f"/api/v1/properties/{prop['id']}", headers={"X-CSRF-Token": ac_csrf}, json={"reports_enabled": True})
+    ver = ac.get(f"/api/v1/properties/{prop['id']}/assignments").json()["version"]
+    ac.put(
+        f"/api/v1/properties/{prop['id']}/assignments",
+        headers={"X-CSRF-Token": ac_csrf},
+        json={"version": ver, "supervisor_ids": [str(sup1.id), str(sup2.id)]},
+    )
+    room = ac.post(
+        f"/api/v1/properties/{prop['id']}/rooms",
+        headers={"X-CSRF-Token": ac_csrf},
+        json={"number": "001", "floor": "1", "room_type_id": rt_map["DELUXE"], "include_today": True},
+    ).json()["room"]
+    return admin, sup1, sup2, ac, ac_csrf, prop, room, rt_map
+
+
+def test_duplicate_room_normalization_and_leading_zeros(db_session, make_client):
+    _, _, _, ac, ac_csrf, prop, room, rt_map = _setup_basic_property(db_session, make_client)
+    assert room["number"] == "001"
+    dup = ac.post(
+        f"/api/v1/properties/{prop['id']}/rooms",
+        headers={"X-CSRF-Token": ac_csrf},
+        json={"number": " 001 ", "floor": "1", "room_type_id": rt_map["DELUXE"], "include_today": True},
+    )
+    assert dup.status_code == 409
+
+
+def test_draft_concurrency_validation_idempotency_and_immutability(db_session, make_client):
+    _, _, _, ac, ac_csrf, prop, _, _ = _setup_basic_property(db_session, make_client)
+    c1 = make_client()
+    _, c1_csrf = login_client(c1, "sup1@example.test", "SupPassword123!")
+    c2 = make_client()
+    _, c2_csrf = login_client(c2, "sup2@example.test", "SupPassword123!")
+
+    roster = c1.get(f"/api/v1/properties/{prop['id']}/roster").json()["items"]
+    s1 = c1.post(f"/api/v1/properties/{prop['id']}/shifts", headers={"X-CSRF-Token": c1_csrf}).json()["shift"]
+    s2 = c2.post(f"/api/v1/properties/{prop['id']}/shifts", headers={"X-CSRF-Token": c2_csrf}).json()["shift"]
+
+    # Sup1 starts draft; Sup2 gets conflict with Sup1's name
+    d1 = c1.post(
+        f"/api/v1/properties/{prop['id']}/inspections",
+        headers={"X-CSRF-Token": c1_csrf},
+        json={"roster_id": roster[0]["id"], "shift_id": s1["id"]},
+    )
+    assert d1.status_code == 201
+    insp = d1.json()["inspection"]
+
+    d2 = c2.post(
+        f"/api/v1/properties/{prop['id']}/inspections",
+        headers={"X-CSRF-Token": c2_csrf},
+        json={"roster_id": roster[0]["id"], "shift_id": s2["id"]},
+    )
+    assert d2.status_code == 409
+    assert "Sup1" in d2.json()["message"]
+
+    # Corrupted JPEG rejected
+    bad = c1.post(
+        f"/api/v1/inspections/{insp['id']}/photos",
+        headers={"X-CSRF-Token": c1_csrf},
+        files={"file": ("bad.jpg", b"not-a-jpeg", "image/jpeg")},
+        data={"capture_id": str(uuid.uuid4()), "view_code": "BEDROOM", "version": str(insp["version"])},
+    )
+    assert bad.status_code == 415
+
+    # Upload 2 photos => reject submit
+    ver = insp["version"]
+    cap_id = str(uuid.uuid4())
+    j1 = make_synthetic_jpeg("bed", (30, 80, 120))
+    u1 = c1.post(
+        f"/api/v1/inspections/{insp['id']}/photos",
+        headers={"X-CSRF-Token": c1_csrf},
+        files={"file": ("1.jpg", j1, "image/jpeg")},
+        data={"capture_id": cap_id, "view_code": "BEDROOM", "version": str(ver)},
+    )
+    assert u1.status_code == 201
+    ver = u1.json()["version"]
+
+    # Repeating identical capture_id is idempotent (no duplicate photo)
+    u1_retry = c1.post(
+        f"/api/v1/inspections/{insp['id']}/photos",
+        headers={"X-CSRF-Token": c1_csrf},
+        files={"file": ("1.jpg", j1, "image/jpeg")},
+        data={"capture_id": cap_id, "view_code": "BEDROOM", "version": str(ver)},
+    )
+    assert u1_retry.status_code == 201
+    assert u1_retry.json()["photo"]["id"] == u1.json()["photo"]["id"]
+
+    j2 = make_synthetic_jpeg("bath", (60, 110, 150))
+    ver = c1.post(
+        f"/api/v1/inspections/{insp['id']}/photos",
+        headers={"X-CSRF-Token": c1_csrf},
+        files={"file": ("2.jpg", j2, "image/jpeg")},
+        data={"capture_id": str(uuid.uuid4()), "view_code": "BATHROOM", "version": str(ver)},
+    ).json()["version"]
+
+    # Fill answers with one missing failure note + invalid N/A on mandatory item
+    items = insp["checklist_snapshot"]["items"]
+    answers = []
+    for it in items:
+        if it["item_key"] == "entry.doors_windows":
+            answers.append({"item_key": it["item_key"], "result": "FAIL", "note": ""})
+        elif it["item_key"] == "general.cleanliness":
+            answers.append({"item_key": it["item_key"], "result": "NA", "note": "skip"})
+        else:
+            answers.append({"item_key": it["item_key"], "result": "PASS", "note": None})
+    ver = c1.patch(
+        f"/api/v1/inspections/{insp['id']}",
+        headers={"X-CSRF-Token": c1_csrf},
+        json={"version": ver, "answers": answers},
+    ).json()["version"]
+
+    bad_sub = c1.post(
+        f"/api/v1/inspections/{insp['id']}/submit",
+        headers={"X-CSRF-Token": c1_csrf, "Idempotency-Key": str(uuid.uuid4())},
+        json={"version": ver, "outcome": "APPROVED"},
+    )
+    assert bad_sub.status_code == 422
+    assert "entry.doors_windows" in bad_sub.json()["fields"]
+    assert "general.cleanliness" in bad_sub.json()["fields"]
+    assert "photos" not in bad_sub.json()["fields"]
+
+    # Fix answers & add 3rd photo; test manipulated outcome rejected
+    ver = c1.patch(
+        f"/api/v1/inspections/{insp['id']}",
+        headers={"X-CSRF-Token": c1_csrf},
+        json={
+            "version": ver,
+            "answers": [
+                {"item_key": "entry.doors_windows", "result": "FAIL", "note": "Latch sticks"},
+                {"item_key": "general.cleanliness", "result": "PASS", "note": None},
+            ],
+        },
+    ).json()["version"]
+    j3 = make_synthetic_jpeg("overview", (90, 140, 180))
+    ver = c1.post(
+        f"/api/v1/inspections/{insp['id']}/photos",
+        headers={"X-CSRF-Token": c1_csrf},
+        files={"file": ("3.jpg", j3, "image/jpeg")},
+        data={"capture_id": str(uuid.uuid4()), "view_code": "OVERVIEW", "version": str(ver)},
+    ).json()["version"]
+
+    wrong_outcome = c1.post(
+        f"/api/v1/inspections/{insp['id']}/submit",
+        headers={"X-CSRF-Token": c1_csrf, "Idempotency-Key": str(uuid.uuid4())},
+        json={"version": ver, "outcome": "APPROVED"},
+    )
+    assert wrong_outcome.status_code == 422
+
+    # Valid submission + idempotent replay
+    idem = str(uuid.uuid4())
+    ok1 = c1.post(
+        f"/api/v1/inspections/{insp['id']}/submit",
+        headers={"X-CSRF-Token": c1_csrf, "Idempotency-Key": idem},
+        json={"version": ver, "outcome": "REQUIRES_CORRECTION"},
+    )
+    assert ok1.status_code == 200
+    ok2 = c1.post(
+        f"/api/v1/inspections/{insp['id']}/submit",
+        headers={"X-CSRF-Token": c1_csrf, "Idempotency-Key": idem},
+        json={"version": ver, "outcome": "REQUIRES_CORRECTION"},
+    )
+    assert ok2.status_code == 200
+    assert ok1.json() == ok2.json()
+
+    # DB immutability trigger prevents editing submitted inspection directly
+    with pytest.raises(DBAPIError, match="immutable"):
+        db_session.execute(
+            text("UPDATE inspections SET outcome = 'APPROVED' WHERE id = :id"),
+            {"id": insp["id"]},
+        )
+        db_session.commit()
+    db_session.rollback()
+
+
+def test_smtp_uncertain_and_recipient_removal(db_session, make_client, smtp_sink):
+    admin, _, _, ac, ac_csrf, prop, _, _ = _setup_basic_property(db_session, make_client)
+    # Advance to next morning so daily report + dispatch are queued
+    set_clock_override(lambda: datetime(2026, 12, 19, 18, 35, 0, tzinfo=UTC))
+    smtp_sink.fail_mode = "disconnect_after_data"
+    run_worker_tick(db_session, "w1")
+    _, ac_csrf = login_client(ac, "admin@example.test", "AdminPassword123!")
+
+    reps = ac.get(f"/api/v1/properties/{prop['id']}/reports").json()["items"]
+    assert len(reps) == 1
+    # Report PDF remains downloadable even though SMTP disconnected!
+    assert reps[0]["state"] == "READY"
+    assert reps[0]["deliveries"][0]["state"] == "UNKNOWN"
+    assert ac.get(f"/api/v1/reports/{reps[0]['id']}/download").status_code == 200
+
+    # Test recipient removal cancels queued resend delivery
+    smtp_sink.fail_mode = None
+    resend = ac.post(
+        f"/api/v1/reports/{reps[0]['id']}/resend",
+        headers={"X-CSRF-Token": ac_csrf},
+        json={"reason": "Verify recipient check"},
+    )
+    assert resend.status_code == 202
+    rec = db_session.query(ReportRecipient).filter_by(property_id=uuid.UUID(prop["id"]), admin_user_id=admin.id).one()
+    rec.enabled = False
+    db_session.commit()
+    run_worker_tick(db_session, "w1")
+    rep_after = ac.get(f"/api/v1/reports/{reps[0]['id']}").json()["report"]
+    assert any(d["state"] == "CANCELLED" for d in rep_after["deliveries"])
+    assert len(smtp_sink.messages) == 0
+
+
+def test_midnight_rollover_blocks_submit_until_moved(db_session, make_client):
+    _, _, _, ac, ac_csrf, prop, _, _ = _setup_basic_property(db_session, make_client)
+    c1 = make_client()
+    _, c1_csrf = login_client(c1, "sup1@example.test", "SupPassword123!")
+    roster = c1.get(f"/api/v1/properties/{prop['id']}/roster").json()["items"]
+    s1 = c1.post(f"/api/v1/properties/{prop['id']}/shifts", headers={"X-CSRF-Token": c1_csrf}).json()["shift"]
+    insp = c1.post(
+        f"/api/v1/properties/{prop['id']}/inspections",
+        headers={"X-CSRF-Token": c1_csrf},
+        json={"roster_id": roster[0]["id"], "shift_id": s1["id"]},
+    ).json()["inspection"]
+    ver = insp["version"]
+    # Move clock past midnight IST (2026-12-19 18:31 UTC = 2026-12-20 00:01 IST)
+    set_clock_override(lambda: datetime(2026, 12, 19, 18, 31, 0, tzinfo=UTC))
+    _, c1_csrf = login_client(c1, "sup1@example.test", "SupPassword123!")
+    sub = c1.post(
+        f"/api/v1/inspections/{insp['id']}/submit",
+        headers={"X-CSRF-Token": c1_csrf, "Idempotency-Key": str(uuid.uuid4())},
+        json={"version": ver, "outcome": "APPROVED"},
+    )
+    assert sub.status_code == 409
+    assert sub.json()["code"] == "DAY_ROLLED_OVER"
+    moved = c1.post(
+        f"/api/v1/inspections/{insp['id']}/move-to-today",
+        headers={"X-CSRF-Token": c1_csrf},
+        json={"version": ver},
+    )
+    assert moved.status_code == 200
+    assert moved.json()["inspection"]["work_date"] == "2026-12-20"
+
+
+def test_admin_edit_room_and_supervisor_details(db_session, make_client):
+    _, sup1, _, ac, ac_csrf, prop, room, rt_map = _setup_basic_property(db_session, make_client)
+
+    # Create a second room to test duplicate rename rejection
+    ac.post(
+        f"/api/v1/properties/{prop['id']}/rooms",
+        headers={"X-CSRF-Token": ac_csrf},
+        json={"number": "002", "floor": "1", "room_type_id": rt_map["DELUXE"], "include_today": True},
+    )
+    dup_edit = ac.patch(
+        f"/api/v1/properties/{prop['id']}/rooms/{room['id']}",
+        headers={"X-CSRF-Token": ac_csrf},
+        json={"number": " 002 "},
+    )
+    assert dup_edit.status_code == 409
+
+    # Valid edit: rename, change wing, floor, room type, and features
+    edited_room = ac.patch(
+        f"/api/v1/properties/{prop['id']}/rooms/{room['id']}",
+        headers={"X-CSRF-Token": ac_csrf},
+        json={
+            "number": "A-101",
+            "wing": "A Wing",
+            "floor": "2",
+            "room_type_id": rt_map["BHK2"],
+            "features": {
+                "bedrooms": 2,
+                "bathrooms": 2,
+                "living_area": True,
+                "kitchen": True,
+                "balcony": True,
+            },
+        },
+    )
+    assert edited_room.status_code == 200, edited_room.text
+    r_data = edited_room.json()["room"]
+    assert r_data["number"] == "A-101"
+    assert r_data["wing"] == "A Wing"
+    assert r_data["floor"] == "2"
+    assert r_data["room_type_code"] == "BHK2"
+    assert r_data["features"]["balcony"] is True
+
+    # Edit supervisor name & email: revokes existing sessions and clears verification
+    sup_c = make_client()
+    login_client(sup_c, "sup1@example.test", "SupPassword123!")
+    assert sup_c.get("/api/v1/properties").status_code == 200
+
+    edited_user = ac.patch(
+        f"/api/v1/users/{sup1.id}",
+        headers={"X-CSRF-Token": ac_csrf},
+        json={"name": "Samir Patel", "email": "samir@example.test"},
+    )
+    assert edited_user.status_code == 200, edited_user.text
+    u_data = edited_user.json()["user"]
+    assert u_data["name"] == "Samir Patel"
+    assert u_data["email"] == "samir@example.test"
+    assert u_data["verified"] is False
+    # Old session was revoked by email change
+    assert sup_c.get("/api/v1/properties").status_code == 401
+
+    # Re-login with new email and test user-centric property assignment update
+    _, sup_csrf = login_client(sup_c, "samir@example.test", "SupPassword123!")
+    assert len(sup_c.get("/api/v1/properties").json()["items"]) == 1
+
+    unassign = ac.put(
+        f"/api/v1/users/{sup1.id}/assignments",
+        headers={"X-CSRF-Token": ac_csrf},
+        json={"property_ids": []},
+    )
+    assert unassign.status_code == 200, unassign.text
+    assert sup_c.get("/api/v1/properties").json()["items"] == []
+    assert sup_csrf
+
+
+def test_supervisor_multiple_properties_and_shift_switch(db_session, make_client):
+    _, sup1, _, ac, ac_csrf, prop1, _, _ = _setup_basic_property(db_session, make_client)
+    prop2 = ac.post(
+        "/api/v1/properties",
+        headers={"X-CSRF-Token": ac_csrf},
+        json={"code": "SECOND", "name": "Second Stay", "kind": "HOTEL", "timezone": "Asia/Kolkata", "send_at_local": "00:05"},
+    ).json()["property"]
+
+    # Assign sup1 to BOTH properties via user-centric assignments endpoint
+    assign = ac.put(
+        f"/api/v1/users/{sup1.id}/assignments",
+        headers={"X-CSRF-Token": ac_csrf},
+        json={"property_ids": [prop1["id"], prop2["id"]]},
+    )
+    assert assign.status_code == 200, assign.text
+
+    sup_c = make_client()
+    _, sup_csrf = login_client(sup_c, "sup1@example.test", "SupPassword123!")
+    listing = sup_c.get("/api/v1/properties").json()
+    assert len(listing["items"]) == 2
+    assert listing["active_shift"] is None
+
+    # Open shift at prop1
+    s1 = sup_c.post(f"/api/v1/properties/{prop1['id']}/shifts", headers={"X-CSRF-Token": sup_csrf})
+    assert s1.status_code == 201
+    listing_open = sup_c.get("/api/v1/properties").json()
+    assert listing_open["active_shift"]["property_id"] == prop1["id"]
+    assert listing_open["active_shift"]["property_name"] == "Test Inn"
+
+    # Attempting to open a second shift at prop2 fails clearly naming Test Inn
+    conflict = sup_c.post(f"/api/v1/properties/{prop2['id']}/shifts", headers={"X-CSRF-Token": sup_csrf})
+    assert conflict.status_code == 409
+    assert "Test Inn" in conflict.json()["message"]
+
+    # After closing prop1 shift, sup1 can open shift at prop2
+    assert sup_c.post(f"/api/v1/shifts/{s1.json()['shift']['id']}/close", headers={"X-CSRF-Token": sup_csrf}, json={}).status_code == 200
+    s2 = sup_c.post(f"/api/v1/properties/{prop2['id']}/shifts", headers={"X-CSRF-Token": sup_csrf})
+    assert s2.status_code == 201
+    assert sup_c.get("/api/v1/properties").json()["active_shift"]["property_id"] == prop2["id"]
+
+
+def test_start_inspection_auto_manages_shift_without_shift_id(db_session, make_client):
+    _, sup1, _, ac, ac_csrf, prop1, _, _ = _setup_basic_property(db_session, make_client)
+    rt_map = {rt["code"]: rt["id"] for rt in ac.get("/api/v1/room-types").json()["items"]}
+    prop2 = ac.post(
+        "/api/v1/properties",
+        headers={"X-CSRF-Token": ac_csrf},
+        json={"code": "SECOND2", "name": "Second Inn", "kind": "HOTEL", "timezone": "Asia/Kolkata", "send_at_local": "00:05"},
+    ).json()["property"]
+    ac.post(
+        f"/api/v1/properties/{prop2['id']}/rooms",
+        headers={"X-CSRF-Token": ac_csrf},
+        json={"number": "201", "floor": "2", "room_type_id": rt_map["DELUXE"], "include_today": True},
+    )
+    ac.put(
+        f"/api/v1/users/{sup1.id}/assignments",
+        headers={"X-CSRF-Token": ac_csrf},
+        json={"property_ids": [prop1["id"], prop2["id"]]},
+    )
+
+    sup_c = make_client()
+    _, sup_csrf = login_client(sup_c, "sup1@example.test", "SupPassword123!")
+
+    # Start inspection at prop1 with NO shift_id => shift created silently
+    r1 = sup_c.get(f"/api/v1/properties/{prop1['id']}/roster").json()["items"][0]
+    insp1 = sup_c.post(
+        f"/api/v1/properties/{prop1['id']}/inspections",
+        headers={"X-CSRF-Token": sup_csrf},
+        json={"roster_id": r1["id"]},
+    )
+    assert insp1.status_code == 201, insp1.text
+    insp1_id = insp1.json()["inspection"]["id"]
+
+    # Discard draft at prop1, then tap room at prop2 with NO shift_id => auto-switches shift silently
+    sup_c.post(
+        f"/api/v1/inspections/{insp1_id}/discard",
+        headers={"X-CSRF-Token": sup_csrf},
+        json={"reason": "Test switch"},
+    )
+    r2 = sup_c.get(f"/api/v1/properties/{prop2['id']}/roster").json()["items"][0]
+    insp2 = sup_c.post(
+        f"/api/v1/properties/{prop2['id']}/inspections",
+        headers={"X-CSRF-Token": sup_csrf},
+        json={"roster_id": r2["id"]},
+    )
+    assert insp2.status_code == 201, insp2.text
+    assert insp2.json()["inspection"]["property_id"] == prop2["id"]
+
+
+
+def test_manual_send_report_to_selected_admin(db_session, make_client, smtp_sink):
+    _, _, _, ac, ac_csrf, prop, _, _ = _setup_basic_property(db_session, make_client)
+    other_admin = seed_user(
+        db_session,
+        name="Ops Manager",
+        email_addr="ops@example.test",
+        password="OpsPassword123!",
+        role="ADMIN",
+        verified=True,
+    )
+    unverified_admin = seed_user(
+        db_session,
+        name="Unverified Admin",
+        email_addr="unv@example.test",
+        password="UnvPassword123!",
+        role="ADMIN",
+        verified=False,
+    )
+
+    # Create a ready daily report via worker
+    set_clock_override(lambda: datetime(2026, 12, 19, 18, 35, 0, tzinfo=UTC))
+    run_worker_tick(db_session, "w1")
+    _, ac_csrf = login_client(ac, "admin@example.test", "AdminPassword123!")
+    smtp_sink.clear()
+
+    rep = ac.get(f"/api/v1/properties/{prop['id']}/reports").json()["items"][0]
+    assert rep["state"] == "READY"
+
+    # Unverified admin must be rejected
+    bad = ac.post(
+        f"/api/v1/reports/{rep['id']}/send-to-admins",
+        headers={"X-CSRF-Token": ac_csrf},
+        json={"recipient_user_ids": [str(unverified_admin.id)]},
+    )
+    assert bad.status_code == 422
+
+    # Verified admin receives the PDF even without being on auto-mail recipient list
+    ok = ac.post(
+        f"/api/v1/reports/{rep['id']}/send-to-admins",
+        headers={"X-CSRF-Token": ac_csrf},
+        json={"recipient_user_ids": [str(other_admin.id)], "note": "Please review today."},
+    )
+    assert ok.status_code == 200, ok.text
+    assert ok.json()["sent_to"] == ["ops@example.test"]
+    assert len(smtp_sink.messages) == 1
+    assert smtp_sink.messages[0].rcpt_to == ["ops@example.test"]
+    assert "Please review today." in smtp_sink.messages[0].raw_bytes.decode("utf-8", errors="ignore")
+
+
+def test_photo_retention_cleanup_safety(db_session, make_client, smtp_sink):
+    from datetime import timedelta
+
+    from app.models import Photo
+    from app.services.retention import run_photo_retention_cleanup
+    from app.services.storage import get_storage
+
+    _, _, _, ac, ac_csrf, prop, _, _ = _setup_basic_property(db_session, make_client)
+    sup_c = make_client()
+    _, sup_csrf = login_client(sup_c, "sup1@example.test", "SupPassword123!")
+
+    roster = sup_c.get(f"/api/v1/properties/{prop['id']}/roster").json()["items"]
+    shift = sup_c.post(f"/api/v1/properties/{prop['id']}/shifts", headers={"X-CSRF-Token": sup_csrf}).json()["shift"]
+    insp = sup_c.post(
+        f"/api/v1/properties/{prop['id']}/inspections",
+        headers={"X-CSRF-Token": sup_csrf},
+        json={"roster_id": roster[0]["id"], "shift_id": shift["id"]},
+    ).json()["inspection"]
+
+    answers = [{"item_key": it["item_key"], "result": "PASS", "note": None} for it in insp["checklist_snapshot"]["items"]]
+    ver = sup_c.patch(
+        f"/api/v1/inspections/{insp['id']}",
+        headers={"X-CSRF-Token": sup_csrf},
+        json={"version": insp["version"], "answers": answers},
+    ).json()["version"]
+
+    photo_ids = []
+    for idx, view in enumerate(["BEDROOM", "BATHROOM", "OVERVIEW"]):
+        jpg = make_synthetic_jpeg(view, (40 + idx * 30, 80, 140))
+        res = sup_c.post(
+            f"/api/v1/inspections/{insp['id']}/photos",
+            headers={"X-CSRF-Token": sup_csrf},
+            files={"file": (f"{view}.jpg", jpg, "image/jpeg")},
+            data={"capture_id": str(uuid.uuid4()), "view_code": view, "version": str(ver)},
+        )
+        assert res.status_code == 201
+        ver = res.json()["version"]
+        photo_ids.append(res.json()["photo"]["id"])
+
+    sub = sup_c.post(
+        f"/api/v1/inspections/{insp['id']}/submit",
+        headers={"X-CSRF-Token": sup_csrf, "Idempotency-Key": str(uuid.uuid4())},
+        json={"version": ver, "outcome": "APPROVED"},
+    )
+    assert sub.status_code == 200
+    storage = get_storage()
+    photo_rows = db_session.query(Photo).filter_by(inspection_id=uuid.UUID(insp["id"])).all()
+    assert len(photo_rows) == 3
+    assert all(storage.exists(p.storage_key) and storage.exists(p.thumb_key) for p in photo_rows)
+
+    # 1. Jump 8 days ahead BEFORE daily PDF/email ran => MUST NOT delete
+    future = datetime(2026, 12, 19, 18, 35, 0, tzinfo=UTC) + timedelta(days=8)
+    set_clock_override(lambda: future)
+    blocked = run_photo_retention_cleanup(db_session, retention_days=7)
+    assert blocked["expired_photos"] == 0
+    assert blocked["skipped_unsafe"] == 3
+    assert all(storage.exists(p.storage_key) for p in photo_rows)
+
+    # 2. Run worker on the following morning (2026-12-20 00:05 IST) so 2026-12-19 daily PDF is READY & ACCEPTED
+    set_clock_override(lambda: datetime(2026, 12, 19, 18, 35, 0, tzinfo=UTC))
+    run_worker_tick(db_session, "w-ret")
+    _, ac_csrf = login_client(ac, "admin@example.test", "AdminPassword123!")
+    rep = ac.get(f"/api/v1/properties/{prop['id']}/reports").json()["items"][0]
+    assert rep["state"] == "READY"
+    assert rep["deliveries"][0]["state"] == "ACCEPTED"
+
+    # Within 7 days => MUST NOT delete yet
+    too_early = run_photo_retention_cleanup(db_session, retention_days=7)
+    assert too_early["expired_photos"] == 0
+    assert all(storage.exists(p.storage_key) for p in photo_rows)
+
+    # 3. After 8 days, dry-run reports 3 eligible without deleting
+    set_clock_override(lambda: future)
+    preview = run_photo_retention_cleanup(db_session, retention_days=7, dry_run=True)
+    assert preview["expired_photos"] == 3
+    assert all(storage.exists(p.storage_key) for p in photo_rows)
+
+    # 4. Real cleanup deletes raw JPEGs, flips state='EXPIRED', keeps PDF downloadable
+    cleaned = run_photo_retention_cleanup(db_session, retention_days=7, dry_run=False)
+    assert cleaned["expired_photos"] == 3
+    db_session.expire_all()
+    after_photos = db_session.query(Photo).filter_by(inspection_id=uuid.UUID(insp["id"])).all()
+    assert all(p.state == "EXPIRED" for p in after_photos)
+    assert all(not storage.exists(p.storage_key) and not storage.exists(p.thumb_key) for p in after_photos)
+    login_client(ac, "admin@example.test", "AdminPassword123!")
+    assert ac.get(f"/api/v1/reports/{rep['id']}/download").status_code == 200
+    assert photo_ids
+    # Immutability trigger still blocks modifying metadata even on EXPIRED photos
+    with pytest.raises(DBAPIError, match="immutable"):
+        db_session.execute(
+            text("UPDATE photos SET view_code = 'DEFECT' WHERE id = :id"),
+            {"id": after_photos[0].id},
+        )
+        db_session.commit()
+    db_session.rollback()
+
+
+def test_single_super_admin_permissions(db_session, make_client):
+    super_admin = seed_user(
+        db_session,
+        name="Super Owner",
+        email_addr="super@example.test",
+        password="SuperPassword123!",
+        role="ADMIN",
+        verified=True,
+    )
+    super_admin.is_super_admin = True
+    db_session.commit()
+
+    # Partial unique index enforces at most ONE Super Admin in the database
+    other_admin = seed_user(
+        db_session,
+        name="Manager Admin",
+        email_addr="manager@example.test",
+        password="ManagerPassword123!",
+        role="ADMIN",
+        verified=True,
+    )
+    other_admin.is_super_admin = True
+    with pytest.raises(DBAPIError):
+        db_session.commit()
+    db_session.rollback()
+
+    mgr_c = make_client()
+    _, mgr_csrf = login_client(mgr_c, "manager@example.test", "ManagerPassword123!")
+
+    # Regular Admin does NOT see Super Admin in GET /users user list
+    mgr_list = mgr_c.get("/api/v1/users").json()["items"]
+    assert all(u["email"] != "super@example.test" for u in mgr_list)
+
+    # Regular Admin CANNOT create or edit/deactivate Admin accounts
+    assert (
+        mgr_c.post(
+            "/api/v1/users",
+            headers={"X-CSRF-Token": mgr_csrf},
+            json={"name": "New Admin", "email": "newadmin@example.test", "role": "ADMIN"},
+        ).status_code
+        == 403
+    )
+    assert (
+        mgr_c.patch(
+            f"/api/v1/users/{super_admin.id}",
+            headers={"X-CSRF-Token": mgr_csrf},
+            json={"name": "Hacked"},
+        ).status_code
+        == 403
+    )
+    assert (
+        mgr_c.post(
+            f"/api/v1/users/{super_admin.id}/invite",
+            headers={"X-CSRF-Token": mgr_csrf},
+        ).status_code
+        == 403
+    )
+
+    # Regular Admin CAN still create Supervisor accounts (username + password)
+    sup_r = mgr_c.post(
+        "/api/v1/users",
+        headers={"X-CSRF-Token": mgr_csrf},
+        json={
+            "name": "Floor Sup",
+            "email": "floorsup",
+            "role": "SUPERVISOR",
+            "password": "SupPassword123!",
+        },
+    )
+    assert sup_r.status_code == 201, sup_r.text
+
+    # Super Admin CAN create, edit, and deactivate Admin accounts
+    sup_c = make_client()
+    me, sup_csrf = login_client(sup_c, "super@example.test", "SuperPassword123!")
+    assert me["is_super_admin"] is True
+
+    created_admin = sup_c.post(
+        "/api/v1/users",
+        headers={"X-CSRF-Token": sup_csrf},
+        json={
+            "name": "Second Admin",
+            "email": "second@example.test",
+            "role": "ADMIN",
+            "password": "SecondPassword123!",
+        },
+    )
+    assert created_admin.status_code == 201, created_admin.text
+    sec_id = created_admin.json()["user"]["id"]
+
+    upd = sup_c.patch(
+        f"/api/v1/users/{sec_id}",
+        headers={"X-CSRF-Token": sup_csrf},
+        json={"active": False},
+    )
+    assert upd.status_code == 200 and upd.json()["user"]["active"] is False
+
+
+def test_bulk_exclude_rooms(db_session, make_client):
+    _, sup, _, ac, ac_csrf, prop, _, rt_map = _setup_basic_property(db_session, make_client)
+    for num in ("102", "103"):
+        r = ac.post(
+            f"/api/v1/properties/{prop['id']}/rooms",
+            headers={"X-CSRF-Token": ac_csrf},
+            json={"number": num, "floor": "1", "room_type_id": rt_map["DELUXE"], "include_today": True},
+        )
+        assert r.status_code == 201
+
+    sup_c = make_client()
+    _, sup_csrf = login_client(sup_c, sup.email, "SupPassword123!")
+    roster_items = sup_c.get(f"/api/v1/properties/{prop['id']}/roster").json()["items"]
+    ids_to_exclude = [it["id"] for it in roster_items if it["room_number"] in {"001", "102"}]
+
+    # Blank reason fails with 422
+    bad = sup_c.post(
+        f"/api/v1/properties/{prop['id']}/roster/bulk-exclude",
+        headers={"X-CSRF-Token": sup_csrf},
+        json={"roster_ids": ids_to_exclude, "exclusion_reason": "   "},
+    )
+    assert bad.status_code == 422
+
+    res = sup_c.post(
+        f"/api/v1/properties/{prop['id']}/roster/bulk-exclude",
+        headers={"X-CSRF-Token": sup_csrf},
+        json={"roster_ids": ids_to_exclude, "exclusion_reason": "Guest checked in / occupied"},
+    )
+    assert res.status_code == 200, res.text
+    assert res.json()["excluded_count"] == 2
+    assert res.json()["skipped_count"] == 0
+
+    after = sup_c.get(f"/api/v1/properties/{prop['id']}/roster").json()
+    assert after["totals"]["excluded"] == 2
+    assert after["totals"]["due"] == 1
+
+    # Supervisor can also restore/include an accidentally excluded room back to pending
+    restored = sup_c.patch(
+        f"/api/v1/properties/{prop['id']}/roster/{ids_to_exclude[0]}",
+        headers={"X-CSRF-Token": sup_csrf},
+        json={"excluded": False},
+    )
+    assert restored.status_code == 200 and restored.json()["excluded"] is False
+    after_restore = sup_c.get(f"/api/v1/properties/{prop['id']}/roster").json()
+    assert after_restore["totals"]["excluded"] == 1
+    assert after_restore["totals"]["due"] == 2
+
+
+def test_partial_sub_room_exclusion_and_checklist(db_session, make_client):
+    _, sup, _, ac, ac_csrf, prop, _, rt_map = _setup_basic_property(db_session, make_client)
+    flat_r = ac.post(
+        f"/api/v1/properties/{prop['id']}/rooms",
+        headers={"X-CSRF-Token": ac_csrf},
+        json={
+            "number": "F.102",
+            "floor": "1",
+            "room_type_id": rt_map["BHK2"],
+            "include_today": True,
+            "features": {
+                "bedrooms": 2,
+                "bathrooms": 2,
+                "living_area": True,
+                "kitchen": True,
+                "balcony": True,
+                "sub_rooms": ["103", "104"],
+            },
+        },
+    )
+    assert flat_r.status_code == 201, flat_r.text
+
+    sup_c = make_client()
+    _, sup_csrf = login_client(sup_c, sup.email, "SupPassword123!")
+    roster = sup_c.get(f"/api/v1/properties/{prop['id']}/roster").json()["items"]
+    flat_roster = next(it for it in roster if it["room_number"] == "F.102")
+
+    # Exclude only sub-room 103 -> flat remains PENDING with partial exclude
+    ex1 = sup_c.patch(
+        f"/api/v1/properties/{prop['id']}/roster/{flat_roster['id']}",
+        headers={"X-CSRF-Token": sup_csrf},
+        json={"exclude_sub_rooms": ["103"], "exclusion_reason": "Guest checked in"},
+    )
+    assert ex1.status_code == 200, ex1.text
+    assert ex1.json()["excluded"] is False
+
+    # Inspecting F.102 skips Room 103 and includes Room 104
+    insp = sup_c.post(
+        f"/api/v1/properties/{prop['id']}/inspections",
+        headers={"X-CSRF-Token": sup_csrf},
+        json={"roster_id": flat_roster["id"]},
+    )
+    assert insp.status_code == 201, insp.text
+    groups = [it["group"] for it in insp.json()["inspection"]["checklist_snapshot"]["items"]]
+    assert "Room 103" not in groups
+    assert "Bathroom 103" not in groups
+    assert "Room 104" in groups
+    assert "Bathroom 104" in groups
+
+    # Discard draft, exclude 104 too (so both 103 and 104 are excluded), then restore only 103
+    insp_id = insp.json()["inspection"]["id"]
+    assert sup_c.post(f"/api/v1/inspections/{insp_id}/discard", headers={"X-CSRF-Token": sup_csrf}, json={"reason": "test"}).status_code == 200
+    ex2 = sup_c.patch(
+        f"/api/v1/properties/{prop['id']}/roster/{flat_roster['id']}",
+        headers={"X-CSRF-Token": sup_csrf},
+        json={"exclude_sub_rooms": ["104"], "exclusion_reason": "Also occupied"},
+    )
+    assert ex2.status_code == 200 and ex2.json()["excluded"] is True
+
+    rest_one = sup_c.patch(
+        f"/api/v1/properties/{prop['id']}/roster/{flat_roster['id']}",
+        headers={"X-CSRF-Token": sup_csrf},
+        json={"restore_sub_rooms": ["103"]},
+    )
+    assert rest_one.status_code == 200 and rest_one.json()["excluded"] is False
+    row_after = next(
+        it
+        for it in sup_c.get(f"/api/v1/properties/{prop['id']}/roster").json()["items"]
+        if it["id"] == flat_roster["id"]
+    )
+    assert [e["sub_room"] for e in row_after["excluded_sub_rooms"]] == ["104"]
+
+
+def test_delete_user_and_reuse_identifier(db_session, make_client):
+    super_admin = seed_user(
+        db_session,
+        name="Super Owner",
+        email_addr="super@example.test",
+        password="SuperPassword123!",
+        role="ADMIN",
+        verified=True,
+    )
+    super_admin.is_super_admin = True
+    mgr = seed_user(
+        db_session,
+        name="Manager",
+        email_addr="mgr@example.test",
+        password="ManagerPassword123!",
+        role="ADMIN",
+        verified=True,
+    )
+    sup = seed_user(
+        db_session,
+        name="Temp Sup",
+        email_addr="temp_sup",
+        password="SupPassword123!",
+        role="SUPERVISOR",
+    )
+    db_session.commit()
+
+    mgr_c = make_client()
+    _, mgr_csrf = login_client(mgr_c, "mgr@example.test", "ManagerPassword123!")
+
+    # Regular Admin CANNOT delete Super Admin or other Admins, CAN delete Supervisors
+    assert mgr_c.delete(f"/api/v1/users/{super_admin.id}", headers={"X-CSRF-Token": mgr_csrf}).status_code == 403
+    del_sup = mgr_c.delete(f"/api/v1/users/{sup.id}", headers={"X-CSRF-Token": mgr_csrf})
+    assert del_sup.status_code == 200, del_sup.text
+
+    # Reuse the exact same username for a new supervisor
+    recreated = mgr_c.post(
+        "/api/v1/users",
+        headers={"X-CSRF-Token": mgr_csrf},
+        json={
+            "name": "New Sup",
+            "email": "temp_sup",
+            "role": "SUPERVISOR",
+            "password": "SupPassword123!",
+        },
+    )
+    assert recreated.status_code == 201, recreated.text
+
+    # Super Admin CAN delete regular Admin and reuse their email
+    sup_c = make_client()
+    _, sup_csrf = login_client(sup_c, "super@example.test", "SuperPassword123!")
+    del_mgr = sup_c.delete(f"/api/v1/users/{mgr.id}", headers={"X-CSRF-Token": sup_csrf})
+    assert del_mgr.status_code == 200, del_mgr.text
+
+    re_mgr = sup_c.post(
+        "/api/v1/users",
+        headers={"X-CSRF-Token": sup_csrf},
+        json={
+            "name": "Manager 2",
+            "email": "mgr@example.test",
+            "role": "ADMIN",
+            "password": "ManagerPassword123!",
+        },
+    )
+    assert re_mgr.status_code == 201, re_mgr.text
+
+
+
+
+
+
