@@ -31,6 +31,13 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const [error, setError] = useState<string | null>(null);
   const queryClient = useQueryClient();
 
+  const clearLocalSession = useCallback(() => {
+    setCsrfToken(null);
+    queryClient.clear();
+    setError(null);
+    setUser(null);
+  }, [queryClient]);
+
   const refresh = useCallback(async () => {
     setLoading(true);
     try {
@@ -72,13 +79,21 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   };
 
   const logout = async () => {
+    setError(null);
     try {
       await apiJson("/auth/logout", "POST");
-    } finally {
-      setCsrfToken(null);
-      queryClient.clear();
-      setError(null);
-      setUser(null);
+      clearLocalSession();
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 401) {
+        clearLocalSession();
+        return;
+      }
+      const message =
+        err instanceof ApiError
+          ? err.message
+          : "Unable to sign out right now. Check your connection and try again.";
+      setError(message);
+      throw err;
     }
   };
 

@@ -1,6 +1,8 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, render, screen, waitFor } from "@testing-library/react";
+import { MemoryRouter } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import App from "../App";
 import { ApiError, apiFetch, apiJson, getCsrfToken, setCsrfToken } from "../lib/api";
 import { AuthProvider, useAuth } from "../lib/auth";
 import {
@@ -23,18 +25,20 @@ describe("api client", () => {
   });
 
   afterEach(() => {
+    vi.restoreAllMocks();
     vi.unstubAllGlobals();
     vi.useRealTimers();
     setCsrfToken(null);
   });
 
-  it("sends CSRF token on mutations, skips on GET, and handles FormData & 204", async () => {
+  it("sends CSRF token on mutations, preserves caller headers, and handles FormData & 204", async () => {
     setCsrfToken("csrf-secret-123");
     const fetchMock = vi
       .fn()
       .mockResolvedValueOnce(jsonResponse({ ok: true }, 200))
       .mockResolvedValueOnce(jsonResponse({ id: "1" }, 200))
-      .mockResolvedValueOnce(new Response(null, { status: 204 }));
+      .mockResolvedValueOnce(new Response(null, { status: 204 }))
+      .mockResolvedValueOnce(jsonResponse({ ok: true }, 200));
     vi.stubGlobal("fetch", fetchMock);
 
     await apiFetch("/health/live");
@@ -43,10 +47,11 @@ describe("api client", () => {
     expect((getInit.headers as Headers).has("X-CSRF-Token")).toBe(false);
     expect(getInit.credentials).toBe("same-origin");
 
-    await apiJson("/properties", "POST", { code: "H2" });
+    await apiJson("/properties", "POST", { code: "H2" }, { "X-Custom": "yes" });
     const [, postInit] = fetchMock.mock.calls[1];
     expect((postInit.headers as Headers).get("X-CSRF-Token")).toBe("csrf-secret-123");
     expect((postInit.headers as Headers).get("Content-Type")).toBe("application/json");
+    expect((postInit.headers as Headers).get("X-Custom")).toBe("yes");
 
     const fd = new FormData();
     fd.append("file", new Blob(["abc"], { type: "image/jpeg" }), "a.jpg");
@@ -55,6 +60,11 @@ describe("api client", () => {
     expect(delRes).toBeUndefined();
     expect((delInit.headers as Headers).get("X-CSRF-Token")).toBe("csrf-secret-123");
     expect((delInit.headers as Headers).has("Content-Type")).toBe(false);
+
+    // Caller-provided X-CSRF-Token is not overwritten
+    await apiJson("/properties", "POST", { code: "H3" }, { "X-CSRF-Token": "caller-csrf" });
+    const [, customInit] = fetchMock.mock.calls[3];
+    expect((customInit.headers as Headers).get("X-CSRF-Token")).toBe("caller-csrf");
   });
 
   it("parses FastAPI validation/AppError payloads and non-JSON responses", async () => {
@@ -88,13 +98,22 @@ describe("api client", () => {
     });
   });
 
-  it("maps network failures and request timeouts to ApiError", async () => {
+  it("maps network failures and clears timeout on successful request", async () => {
     vi.stubGlobal("fetch", vi.fn().mockRejectedValueOnce(new TypeError("Failed to fetch")));
     await expect(apiFetch("/auth/me")).rejects.toMatchObject({
       status: 0,
       code: "NETWORK_ERROR",
     });
 
+    vi.useFakeTimers();
+    const clearSpy = vi.spyOn(globalThis, "clearTimeout");
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValueOnce(jsonResponse({ status: "ok" })));
+    const result = await apiFetch<{ status: string }>("/health/live", { timeoutMs: 500 });
+    expect(result).toEqual({ status: "ok" });
+    expect(clearSpy).toHaveBeenCalled();
+  });
+
+  it("times out while waiting for response headers", async () => {
     vi.useFakeTimers();
     vi.stubGlobal(
       "fetch",
@@ -116,6 +135,46 @@ describe("api client", () => {
     await vi.advanceTimersByTimeAsync(250);
     await expectation;
   });
+
+  it("times out while reading a stalled response body", async () => {
+    vi.useFakeTimers();
+    const stalledResponse = {
+      ok: true,
+      status: 200,
+      text: () => new Promise<string>(() => {}),
+    } as unknown as Response;
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValueOnce(stalledResponse));
+
+    const pending = apiFetch("/reports", { timeoutMs: 250 });
+    const expectation = expect(pending).rejects.toMatchObject({
+      status: 0,
+      code: "REQUEST_TIMEOUT",
+    });
+    await vi.advanceTimersByTimeAsync(250);
+    await expectation;
+  });
+
+  it("supports external AbortSignal cancellation without misreporting timeout", async () => {
+    const external = new AbortController();
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockImplementation(
+        (_url: string, init?: RequestInit) =>
+          new Promise((_resolve, reject) => {
+            init?.signal?.addEventListener("abort", () => {
+              reject(new DOMException("The operation was aborted.", "AbortError"));
+            });
+          }),
+      ),
+    );
+
+    const pending = apiFetch("/auth/me", { signal: external.signal, timeoutMs: 10_000 });
+    external.abort();
+    await expect(pending).rejects.toMatchObject({
+      status: 0,
+      code: "REQUEST_ABORTED",
+    });
+  });
 });
 
 function AuthProbe() {
@@ -128,7 +187,7 @@ function AuthProbe() {
       <button type="button" onClick={() => void login("a@b.com", "secret123")}>
         login
       </button>
-      <button type="button" onClick={() => void logout()}>
+      <button type="button" onClick={() => void logout().catch(() => {})}>
         logout
       </button>
       <button type="button" onClick={() => void refresh()}>
@@ -138,19 +197,22 @@ function AuthProbe() {
   );
 }
 
-function renderAuthProbe() {
-  const qc = new QueryClient();
-  return render(
-    <QueryClientProvider client={qc}>
-      <AuthProvider>
-        <AuthProbe />
-      </AuthProvider>
-    </QueryClientProvider>,
-  );
+function renderAuthProbe(qc = new QueryClient()) {
+  return {
+    qc,
+    ...render(
+      <QueryClientProvider client={qc}>
+        <AuthProvider>
+          <AuthProbe />
+        </AuthProvider>
+      </QueryClientProvider>,
+    ),
+  };
 }
 
 describe("AuthProvider", () => {
   afterEach(() => {
+    vi.restoreAllMocks();
     vi.unstubAllGlobals();
     setCsrfToken(null);
   });
@@ -207,7 +269,10 @@ describe("AuthProvider", () => {
     expect(getCsrfToken()).toBeNull();
   });
 
-  it("handles login and logout CSRF lifecycle", async () => {
+  it("handles successful login and logout clearing user, CSRF token, and query cache", async () => {
+    const qc = new QueryClient();
+    qc.setQueryData(["properties"], [{ id: "p1" }]);
+
     const fetchMock = vi
       .fn()
       .mockResolvedValueOnce(jsonResponse({ code: "UNAUTHENTICATED", message: "Sign in" }, 401))
@@ -227,7 +292,7 @@ describe("AuthProvider", () => {
       .mockResolvedValueOnce(jsonResponse({ ok: true }));
     vi.stubGlobal("fetch", fetchMock);
 
-    renderAuthProbe();
+    renderAuthProbe(qc);
     await waitFor(() => expect(screen.getByTestId("loading")).toHaveTextContent("false"));
 
     await act(async () => {
@@ -236,13 +301,106 @@ describe("AuthProvider", () => {
     await waitFor(() => expect(screen.getByTestId("user")).toHaveTextContent("sup@home2.test:SUPERVISOR"));
     expect(getCsrfToken()).toBe("tok-login");
 
+    qc.setQueryData(["cached-visit"], { id: "v1" });
     await act(async () => {
       screen.getByText("logout").click();
     });
     await waitFor(() => expect(screen.getByTestId("user")).toHaveTextContent("none"));
     expect(getCsrfToken()).toBeNull();
+    expect(screen.getByTestId("error")).toHaveTextContent("none");
+    expect(qc.getQueryData(["cached-visit"])).toBeUndefined();
     const [, logoutInit] = fetchMock.mock.calls[2];
     expect((logoutInit.headers as Headers).get("X-CSRF-Token")).toBe("tok-login");
+  });
+
+  it("preserves auth state on logout HTTP/network failure and allows retry in UI", async () => {
+    Element.prototype.scrollIntoView = vi.fn();
+    const qc = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    const logoutResponses: Array<() => Promise<Response>> = [
+      () => Promise.resolve(jsonResponse({ code: "INTERNAL_ERROR", message: "Logout error" }, 500)),
+      () => Promise.reject(new TypeError("Network error")),
+      () => Promise.resolve(jsonResponse({ ok: true })),
+    ];
+    const fetchMock = vi.fn((url: string) => {
+      if (url === "/api/v1/auth/me") {
+        return Promise.resolve(
+          jsonResponse({
+            user: {
+              id: "u3",
+              name: "Admin User",
+              email: "admin@home2.test",
+              role: "ADMIN",
+              active: true,
+              verified: true,
+            },
+            csrf_token: "tok-active",
+          }),
+        );
+      }
+      if (url.startsWith("/api/v1/dashboard")) {
+        return Promise.resolve(
+          jsonResponse({
+            totals: {
+              due: 0,
+              inspected: 0,
+              approved: 0,
+              requires_correction: 0,
+              pending: 0,
+              excluded: 0,
+              submitted_visits: 0,
+              open_issues: 0,
+              completion_pct: null,
+              approval_rate_pct: null,
+            },
+            properties: [],
+          }),
+        );
+      }
+      if (url === "/api/v1/auth/logout") {
+        const next = logoutResponses.shift();
+        if (next) return next();
+      }
+      return Promise.resolve(jsonResponse({}));
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    render(
+      <QueryClientProvider client={qc}>
+        <MemoryRouter initialEntries={["/admin"]}>
+          <AuthProvider>
+            <App />
+          </AuthProvider>
+        </MemoryRouter>
+      </QueryClientProvider>,
+    );
+
+    await waitFor(() => expect(screen.getByRole("button", { name: "Sign out" })).toBeInTheDocument());
+
+    // First attempt: HTTP 500 -> stays logged in, preserves CSRF token, shows error & retry button
+    await act(async () => {
+      screen.getByRole("button", { name: "Sign out" }).click();
+    });
+    await waitFor(() => expect(screen.getByRole("alert")).toHaveTextContent("Sign-out failed: Logout error"));
+    expect(getCsrfToken()).toBe("tok-active");
+    expect(screen.getByText("Admin User")).toBeInTheDocument();
+
+    // Second attempt via Retry button: network failure -> stays logged in, shows network message
+    await act(async () => {
+      screen.getByRole("button", { name: "Retry sign out" }).click();
+    });
+    await waitFor(() =>
+      expect(screen.getByRole("alert")).toHaveTextContent("Unable to reach the server"),
+    );
+    expect(getCsrfToken()).toBe("tok-active");
+
+    // Third attempt via Retry button: succeeds -> redirects to /login and clears CSRF token
+    await act(async () => {
+      screen.getByRole("button", { name: "Retry sign out" }).click();
+    });
+    await waitFor(() => expect(screen.getByRole("heading", { name: "Digi Room Inspect" })).toBeInTheDocument());
+    expect(getCsrfToken()).toBeNull();
   });
 });
 

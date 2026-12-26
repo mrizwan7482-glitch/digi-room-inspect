@@ -29,6 +29,42 @@ export function getCsrfToken(): string | null {
   return memoryCsrfToken;
 }
 
+function mapFetchFailure(
+  err: unknown,
+  timedOut: boolean,
+  externalSignal: AbortSignal | null | undefined,
+  fallbackStatus: number,
+  networkMessage: string,
+): ApiError {
+  if (timedOut) {
+    return new ApiError(0, "REQUEST_TIMEOUT", "Request timed out. Check your connection and try again.");
+  }
+  if (externalSignal?.aborted || (err instanceof DOMException && err.name === "AbortError")) {
+    return new ApiError(0, "REQUEST_ABORTED", "Request was cancelled.");
+  }
+  return new ApiError(fallbackStatus, "NETWORK_ERROR", networkMessage);
+}
+
+async function readResponseText(res: Response, signal: AbortSignal): Promise<string> {
+  if (signal.aborted) {
+    throw new DOMException("The operation was aborted.", "AbortError");
+  }
+  let onAbort: (() => void) | undefined;
+  try {
+    return await Promise.race([
+      res.text(),
+      new Promise<never>((_resolve, reject) => {
+        onAbort = () => reject(new DOMException("The operation was aborted.", "AbortError"));
+        signal.addEventListener("abort", onAbort, { once: true });
+      }),
+    ]);
+  } finally {
+    if (onAbort) {
+      signal.removeEventListener("abort", onAbort);
+    }
+  }
+}
+
 export async function apiFetch<T>(
   path: string,
   options: ApiFetchOptions = {},
@@ -38,7 +74,7 @@ export async function apiFetch<T>(
   const headers = new Headers(init.headers || {});
   const isMutation = !["GET", "HEAD", "OPTIONS"].includes(method);
 
-  if (isMutation && memoryCsrfToken) {
+  if (isMutation && memoryCsrfToken && !headers.has("X-CSRF-Token")) {
     headers.set("X-CSRF-Token", memoryCsrfToken);
   }
   if (
@@ -70,23 +106,67 @@ export async function apiFetch<T>(
         }, timeoutMs)
       : undefined;
 
-  let res: Response;
   try {
-    res = await fetch(`/api/v1${normalizedPath}`, {
-      ...init,
-      method,
-      headers,
-      credentials: "same-origin",
-      signal: controller.signal,
-    });
-  } catch (err) {
-    if (timedOut) {
-      throw new ApiError(0, "REQUEST_TIMEOUT", "Request timed out. Check your connection and try again.");
+    let res: Response;
+    try {
+      res = await fetch(`/api/v1${normalizedPath}`, {
+        ...init,
+        method,
+        headers,
+        credentials: "same-origin",
+        signal: controller.signal,
+      });
+    } catch (err) {
+      throw mapFetchFailure(
+        err,
+        timedOut,
+        externalSignal,
+        0,
+        "Unable to reach the server. Check your connection and try again.",
+      );
     }
-    if (externalSignal?.aborted || (err instanceof DOMException && err.name === "AbortError")) {
-      throw new ApiError(0, "REQUEST_ABORTED", "Request was cancelled.");
+
+    if (res.status === 204) {
+      return undefined as T;
     }
-    throw new ApiError(0, "NETWORK_ERROR", "Unable to reach the server. Check your connection and try again.");
+
+    let text: string;
+    try {
+      text = await readResponseText(res, controller.signal);
+    } catch (err) {
+      throw mapFetchFailure(
+        err,
+        timedOut,
+        externalSignal,
+        res.status,
+        "Connection lost while reading the server response.",
+      );
+    }
+
+    let data: unknown = null;
+    if (text) {
+      try {
+        data = JSON.parse(text);
+      } catch {
+        data = text;
+      }
+    }
+
+    if (!res.ok) {
+      const obj = (typeof data === "object" && data !== null ? data : {}) as {
+        code?: string;
+        message?: string;
+        fields?: Record<string, string>;
+      };
+      throw new ApiError(
+        res.status,
+        obj.code || "HTTP_ERROR",
+        obj.message || `Request failed (${res.status})`,
+        obj.fields || {},
+      );
+    }
+
+    return data as T;
   } finally {
     if (timer !== undefined) {
       clearTimeout(timer);
@@ -95,42 +175,6 @@ export async function apiFetch<T>(
       externalSignal.removeEventListener("abort", onExternalAbort);
     }
   }
-
-  if (res.status === 204) {
-    return undefined as T;
-  }
-
-  let text: string;
-  try {
-    text = await res.text();
-  } catch {
-    throw new ApiError(res.status, "NETWORK_ERROR", "Connection lost while reading the server response.");
-  }
-
-  let data: unknown = null;
-  if (text) {
-    try {
-      data = JSON.parse(text);
-    } catch {
-      data = text;
-    }
-  }
-
-  if (!res.ok) {
-    const obj = (typeof data === "object" && data !== null ? data : {}) as {
-      code?: string;
-      message?: string;
-      fields?: Record<string, string>;
-    };
-    throw new ApiError(
-      res.status,
-      obj.code || "HTTP_ERROR",
-      obj.message || `Request failed (${res.status})`,
-      obj.fields || {},
-    );
-  }
-
-  return data as T;
 }
 
 export function apiJson<T>(
