@@ -1,67 +1,88 @@
-# Home2 · Digi Room Inspect — AWS Lightsail Deployment Guide
+# Home2 · Digi Room Inspect — AWS Lightsail Production Deployment Guide
 
-Production deployment guide for **AWS Lightsail (Mumbai `ap-south-1`, 2 GB RAM / 60 GB SSD, Ubuntu 24.04 LTS)** using Docker Compose (`infra/compose.prod.yaml`), local SSD storage (no S3 required), 60-day raw photo retention, permanent PDF archive, and Let's Encrypt HTTPS (required for mobile camera & Chrome **Install app** PWA).
-
----
-
-## 1. Create Lightsail Instance & Point Domain
-
-1. In the **AWS Lightsail Console**, create an instance:
-   - **Region**: Mumbai (`ap-south-1`)
-   - **Blueprint**: **OS Only → Ubuntu 24.04 LTS**
-   - **Plan**: **2 GB RAM / 2 vCPU / 60 GB SSD**
-2. Go to **Networking**:
-   - Attach a **Static IP** (free while attached to the running instance).
-   - Under **IPv4 Firewall**, allow only:
-     - `22` (SSH — restrict to your IP if possible)
-     - `80` (HTTP — needed for Let's Encrypt & HTTPS redirect)
-     - `443` (HTTPS)
-   - Keep `5432` (PostgreSQL) and `8000` (API) closed to the public.
-3. Turn on **Automatic Snapshots** in Lightsail (**Snapshots → Automatic snapshots**) for daily full-server backups (OS + PostgreSQL + photos + PDFs).
-4. At your domain DNS provider, add an **`A` record**:
-   - **Host**: `inspect` (for `inspect.yourdomain.com`) or `@`
-   - **Value**: your **Lightsail Static IP**
-   - **TTL**: `300`
-   Verify DNS resolves before issuing SSL:
-   ```bash
-   dig +short inspect.yourdomain.com
-   ```
+Production deployment guide for **AWS Lightsail (Mumbai `ap-south-1`, 2 GB RAM / 2 vCPU / 60 GB SSD, Ubuntu 24.04 LTS)** using Docker Compose (`infra/compose.prod.yaml`), local SSD storage, 60-day raw photo retention, permanent PDF archive, and Let's Encrypt HTTPS for `digiroominspect.duckdns.org`.
 
 ---
 
-## 2. Prepare Server (Swap, Docker, Certbot)
+## 1. Server Prerequisites & Existing Infrastructure
 
-SSH into your Lightsail instance as `ubuntu`:
+Target production environment:
+
+| Setting | Value |
+|---|---|
+| Region / Plan | Mumbai (`ap-south-1`) · 2 GB RAM / 2 vCPU / 60 GB SSD |
+| OS | Ubuntu 24.04 LTS |
+| Static IPv4 | `3.6.13.240` |
+| Domain | `digiroominspect.duckdns.org` |
+| Lightsail Firewall | Ports `22` (SSH), `80` (HTTP), `443` (HTTPS) only |
+| Host Firewall | `ufw` enabled (`22`, `80`, `443` allowed) |
+| Existing TLS Cert | `/etc/letsencrypt/live/digiroominspect.duckdns.org/{fullchain,privkey}.pem` |
+
+Verify DNS, firewall, and existing certificate before starting:
 
 ```bash
-sudo apt update && sudo apt upgrade -y
-sudo apt install -y git curl ca-certificates certbot
+dig +short digiroominspect.duckdns.org   # Should return 3.6.13.240
+sudo ufw status verbose
+sudo certbot certificates
+```
 
-# Add 2 GB swap from existing 60 GB SSD ($0 cost, prevents OOM during Docker builds & Chromium PDF renders)
+Keep PostgreSQL (`5432`) and FastAPI (`8000`) closed in both Lightsail Firewall and UFW. Enable **Lightsail Automatic Snapshots** in the AWS Lightsail Console for daily full-disk backups.
+
+---
+
+## 2. Configure 2 GB Swap (for 2 GB RAM Server)
+
+Check if swap is already enabled; if empty, create a 2 GB swap file on the 60 GB SSD to prevent OOM during Docker builds and Chromium PDF rendering:
+
+```bash
+swapon --show
+free -h
+
+# Run only if no swap is active yet:
 sudo fallocate -l 2G /swapfile
 sudo chmod 600 /swapfile
 sudo mkswap /swapfile
 sudo swapon /swapfile
 echo '/swapfile none swap sw 0 0' | sudo tee -a /etc/fstab
+echo 'vm.swappiness=10' | sudo tee /etc/sysctl.d/99-swap.conf
+sudo sysctl -p /etc/sysctl.d/99-swap.conf
 free -h
+```
 
-# Install Docker Engine + Docker Compose v2
+---
+
+## 3. Install Docker Engine & Compose v2
+
+```bash
+sudo apt update && sudo apt upgrade -y
+sudo apt install -y git curl ca-certificates
+
 curl -fsSL https://get.docker.com | sudo sh
 sudo usermod -aG docker "$USER"
 newgrp docker
+
 docker --version && docker compose version
 ```
 
 ---
 
-## 3. Clone Repository & Configure `.env.prod`
+## 4. Clone Repository from `main`
 
 ```bash
 sudo mkdir -p /opt/digi-room-inspect
 sudo chown "$USER":"$USER" /opt/digi-room-inspect
-git clone <YOUR_GIT_REPO_URL> /opt/digi-room-inspect
+git clone -b main https://github.com/mrizwan7482-glitch/digi-room-inspect.git /opt/digi-room-inspect
 cd /opt/digi-room-inspect
+```
 
+---
+
+## 5. Configure Production Environment (`.env.prod`)
+
+`.env.prod` is excluded from Git via `.gitignore`. Never commit real secrets or passwords.
+
+```bash
+cd /opt/digi-room-inspect
 cp .env.prod.example .env.prod
 chmod 600 .env.prod
 
@@ -73,10 +94,10 @@ Edit `.env.prod` (`nano .env.prod`) and verify every value:
 
 ```env
 APP_ENV=production
-DOMAIN=inspect.yourdomain.com
-PUBLIC_BASE_URL=https://inspect.yourdomain.com
+DOMAIN=digiroominspect.duckdns.org
+PUBLIC_BASE_URL=https://digiroominspect.duckdns.org
 COOKIE_SECURE=true
-TRUSTED_ORIGINS=https://inspect.yourdomain.com
+TRUSTED_ORIGINS=https://digiroominspect.duckdns.org
 
 POSTGRES_DB=digi_room_inspect
 POSTGRES_USER=dri_app
@@ -87,11 +108,17 @@ DB_PORT=5432
 DEFAULT_TIMEZONE=Asia/Kolkata
 DEFAULT_REPORT_SEND_TIME=00:05
 
-# Local SSD storage (shared volume between api and worker; no S3 needed)
+# Private local SSD storage (shared Docker volume between api and worker)
 STORAGE_BACKEND=local
 LOCAL_STORAGE_ROOT=/var/lib/digi-room-inspect/private
 
-# Email (example: Gmail SMTP with App Password)
+S3_BUCKET=
+S3_ENDPOINT_URL=
+S3_REGION=
+S3_ACCESS_KEY_ID=
+S3_SECRET_ACCESS_KEY=
+
+# SMTP (e.g. Gmail SMTP with Google App Password)
 SMTP_HOST=smtp.gmail.com
 SMTP_PORT=587
 SMTP_SECURITY=starttls
@@ -104,121 +131,262 @@ PHOTO_RETENTION_DAYS=60
 ```
 
 > **Notes:**
-> - `PHOTO_RETENTION_DAYS=60` keeps raw inspection JPEGs for **2 months** (~2.5–5 GB) and automatically deletes raw JPEGs older than 60 days once reports exist.
-> - **PDF reports are kept permanently** (~7–10 GB over 2 years), fitting easily inside the 60 GB SSD.
-> - If using Gmail SMTP, generate a **Google App Password** (with 2-Step Verification enabled) for `SMTP_PASSWORD`.
+> - `PHOTO_RETENTION_DAYS=60` keeps raw inspection JPEGs for 60 days and deletes them once archived in a `READY` daily PDF (and accepted via email if enabled).
+> - Generated PDFs are archived permanently in the `storage_data` volume.
 
 ---
 
-## 4. Issue SSL Certificate (HTTPS)
+## 6. Preserve Existing SSL Certificate & Transition from Host Nginx to Docker Nginx
 
-Port `80` is free before starting Nginx, so obtain the Let's Encrypt certificate cleanly:
+Host Nginx currently occupies ports `80` and `443`, while Docker Compose `web` needs ports `80` and `443`. Follow this safe migration sequence **without deleting `/etc/letsencrypt`**:
 
 ```bash
-sudo certbot certonly --standalone -d inspect.yourdomain.com --agree-tos -m you@yourdomain.com --non-interactive
+# 1. Verify existing Let's Encrypt certificate files are intact
+sudo ls -la /etc/letsencrypt/live/digiroominspect.duckdns.org/
+
+# 2. Back up host Nginx & Let's Encrypt configs before making changes
+sudo tar -czf /root/host-nginx-letsencrypt-backup-$(date +%F).tar.gz /etc/nginx /etc/letsencrypt
+
+# 3. Create the shared ACME webroot directory for Docker Nginx + Certbot renewals
+sudo mkdir -p /var/www/certbot
+sudo chmod 755 /var/www/certbot
+
+# 4. Stop and disable host Nginx (do NOT purge /etc/letsencrypt)
+sudo systemctl stop nginx
+sudo systemctl disable nginx
+
+# 5. Confirm ports 80 and 443 are now free
+sudo ss -tulpn | grep -E ':80\b|:443\b' || echo "Ports 80 and 443 are free"
 ```
 
 ---
 
-## 5. Build, Migrate Database, Create Admin & Start
+## 7. Start PostgreSQL & Validate Compose Configuration
 
 ```bash
 cd /opt/digi-room-inspect
 
-# 1. Start PostgreSQL first
-docker compose --env-file .env.prod -f infra/compose.prod.yaml up -d --build db
+# Validate resolved Compose configuration
+docker compose --env-file .env.prod -f infra/compose.prod.yaml config >/dev/null && echo "Compose config OK"
 
-# 2. Run database migrations
+# Start PostgreSQL 17 and wait until healthy
+docker compose --env-file .env.prod -f infra/compose.prod.yaml up -d db
+docker compose --env-file .env.prod -f infra/compose.prod.yaml ps
+```
+
+---
+
+## 8. Run Alembic Migrations
+
+```bash
+cd /opt/digi-room-inspect
+docker compose --env-file .env.prod -f infra/compose.prod.yaml build api
 docker compose --env-file .env.prod -f infra/compose.prod.yaml run --rm api alembic upgrade head
+```
 
-# 3. Create your initial Super Admin / Admin account
+---
+
+## 9. Create Initial Admin Account
+
+```bash
+cd /opt/digi-room-inspect
 docker compose --env-file .env.prod -f infra/compose.prod.yaml run --rm api python -m app.cli create-admin
+```
 
-# 4. (Optional) Seed Home2 Apartments & Home2 Residency properties + rooms
-docker compose --env-file .env.prod -f infra/compose.prod.yaml run --rm api python -m app.cli reset-seed-properties --yes
+> **Optional property room seed:** If you create properties with codes `H2SUITES` and `H2RESIDENCY` in the Admin UI first, you can populate their room inventory via:
+> ```bash
+> docker compose --env-file .env.prod -f infra/compose.prod.yaml run --rm api python -m app.cli reset-seed-properties --yes
+> ```
+> *(Do not run `reset-seed-properties` before those properties exist, or on a live database with inspection history you want to keep.)*
 
-# 5. Start API, background Worker (PDF + email + retention), and Nginx Web UI
+---
+
+## 10. Start API, Worker & Docker Nginx Web Services
+
+```bash
+cd /opt/digi-room-inspect
 docker compose --env-file .env.prod -f infra/compose.prod.yaml up -d --build
 docker compose --env-file .env.prod -f infra/compose.prod.yaml ps
 ```
 
-Verify health:
+Check that `db`, `api`, `worker`, and `web` are all `Up` (and `db`, `api`, `web` show `healthy`).
+
+---
+
+## 11. Health & Playwright PDF Verification
+
+Verify container health, Nginx syntax, worker heartbeat, and Playwright Chromium PDF generation running as non-root `appuser`:
 
 ```bash
-curl -fsS https://inspect.yourdomain.com/api/v1/health/ready
+cd /opt/digi-room-inspect
+
+# 1. Verify Nginx configuration inside the web container
+docker compose --env-file .env.prod -f infra/compose.prod.yaml exec -T web nginx -t
+
+# 2. Verify backend user & Playwright Chromium PDF rendering inside the worker container
+docker compose --env-file .env.prod -f infra/compose.prod.yaml exec -T worker python -c '
+import os, getpass
+from app.services.reports import _render_html_to_pdf
+pdf = _render_html_to_pdf("<html><body><h1>PDF Smoke Check</h1></body></html>")
+assert pdf.startswith(b"%PDF-"), f"Unexpected output: {pdf[:16]!r}"
+print("user:", getpass.getuser(), "uid:", os.getuid(), "pdf_bytes:", len(pdf))
+'
+
+# 3. Verify worker and API share storage_data
+docker compose --env-file .env.prod -f infra/compose.prod.yaml exec -T api sh -c 'touch /var/lib/digi-room-inspect/private/.write_test'
+docker compose --env-file .env.prod -f infra/compose.prod.yaml exec -T worker sh -c 'test -f /var/lib/digi-room-inspect/private/.write_test && rm /var/lib/digi-room-inspect/private/.write_test && echo "Shared storage OK"'
 ```
 
 ---
 
-## 6. Post-Deploy Verification Checklist
+## 12. HTTPS, Redirect & Application Verification
 
-1. **Login**: Open `https://inspect.yourdomain.com` in Chrome — confirm the warm orange/gold **Home2** logo & favicon load cleanly.
-2. **PWA Install ("Install app")**:
-   - **Desktop Chrome / Edge**: Click the **Install** icon in the address bar.
-   - **Android Chrome**: Tap `⋮` → **Add to Home screen / Install app**.
-   - **iPhone Safari**: Tap **Share** → **Add to Home Screen**.
-3. **Email verification (for daily report emails)**: Verify any Admin user email who should receive daily PDFs from **Users & Audit**.
-4. **PDF & Email test**: Open **Properties → Edit & configure** and **Daily reports → Generate daily PDF** to confirm Playwright Chromium generates PDFs cleanly.
+```bash
+# 1. HTTP -> HTTPS redirect
+curl -I -s http://digiroominspect.duckdns.org | grep -iE 'HTTP/|location:'
+
+# 2. API readiness over HTTPS
+curl -fsS https://digiroominspect.duckdns.org/api/v1/health/ready
+
+# 3. SPA route over HTTPS
+curl -fsS -o /dev/null -w "%{http_code}\n" https://digiroominspect.duckdns.org/login
+
+# 4. Verify internal ports 5432 and 8000 are NOT exposed publicly
+sudo ss -tulpn | grep -E ':80\b|:443\b|:5432\b|:8000\b'
+```
+
+Browser checks:
+1. Open `https://digiroominspect.duckdns.org` in Chrome and sign in with the Admin account.
+2. Verify PWA installability (**Install app** in Chrome/Edge or **Add to Home Screen** on mobile).
+3. Verify Admin email address in **Users & Audit**, then trigger a test PDF from **Daily reports → Generate daily PDF**.
 
 ---
 
-## 7. Automated DB Backups & SSL Renewal
+## 13. Automated PostgreSQL Backups (14-Day Retention)
 
-### Daily PostgreSQL dump (14-day retention)
-
-Create `/usr/local/bin/dri-pg-backup.sh`:
+Create `/var/backups/digi-room-inspect` owned by `root:root` (`0700`) and install `/usr/local/bin/dri-pg-backup.sh` without exposing database passwords in CLI arguments or logs:
 
 ```bash
+sudo mkdir -p /var/backups/digi-room-inspect
+sudo chown root:root /var/backups/digi-room-inspect
+sudo chmod 700 /var/backups/digi-room-inspect
+sudo touch /var/log/dri-pg-backup.log
+sudo chmod 640 /var/log/dri-pg-backup.log
+
 sudo tee /usr/local/bin/dri-pg-backup.sh >/dev/null <<'EOF'
 #!/usr/bin/env bash
 set -euo pipefail
-BACKUP_DIR=/var/backups/digi-room-inspect
-mkdir -p "$BACKUP_DIR"
+
+BACKUP_DIR="/var/backups/digi-room-inspect"
+LOG_FILE="/var/log/dri-pg-backup.log"
+STAMP="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+DUMP_FILE="${BACKUP_DIR}/dri_$(date +%F).dump"
+TMP_FILE="${DUMP_FILE}.tmp"
+
+exec >>"$LOG_FILE" 2>&1
+echo "[$STAMP] Starting PostgreSQL backup"
+
+trap 'rm -f "$TMP_FILE"; echo "[$(date -u +%Y-%m-%dT%H:%M:%SZ)] ERROR: PostgreSQL backup failed" >&2' ERR
+
 cd /opt/digi-room-inspect
 docker compose --env-file .env.prod -f infra/compose.prod.yaml exec -T db \
-  pg_dump -U dri_app -Fc digi_room_inspect > "$BACKUP_DIR/dri_$(date +%F).dump"
+  sh -c 'pg_dump -U "$POSTGRES_USER" -Fc "$POSTGRES_DB"' > "$TMP_FILE"
+
+if [ ! -s "$TMP_FILE" ]; then
+  echo "[$STAMP] ERROR: Backup file is empty"
+  exit 1
+fi
+
+mv "$TMP_FILE" "$DUMP_FILE"
+chmod 600 "$DUMP_FILE"
 find "$BACKUP_DIR" -name 'dri_*.dump' -mtime +14 -delete
+
+echo "[$(date -u +%Y-%m-%dT%H:%M:%SZ)] Backup completed: $DUMP_FILE ($(du -h "$DUMP_FILE" | cut -f1))"
 EOF
-sudo chmod +x /usr/local/bin/dri-pg-backup.sh
+sudo chmod 700 /usr/local/bin/dri-pg-backup.sh
 ```
 
-Schedule it daily at `02:30` via cron (`crontab -e`):
+Schedule the backup in **root's crontab** (`sudo crontab -e`) so it has permission to write to `/var/backups/digi-room-inspect` and `/var/log/dri-pg-backup.log`:
 
 ```cron
 30 2 * * * /usr/local/bin/dri-pg-backup.sh
 ```
 
-*(Lightsail **Automatic Snapshots** backs up `/var/backups/digi-room-inspect` and the `storage_data` volume containing all photos and PDFs.)*
-
-### SSL Certificate Renewal
-
-Certbot installs a systemd timer automatically. Add a hook so Nginx reloads after renewal:
+Verify installation and backup integrity:
 
 ```bash
-sudo mkdir -p /etc/letsencrypt/renewal-hooks/deploy
-sudo tee /etc/letsencrypt/renewal-hooks/deploy/reload-dri-web.sh >/dev/null <<'EOF'
-#!/usr/bin/env bash
-cd /opt/digi-room-inspect
-docker compose --env-file .env.prod -f infra/compose.prod.yaml restart web
-EOF
-sudo chmod +x /etc/letsencrypt/renewal-hooks/deploy/reload-dri-web.sh
+sudo crontab -l
+sudo /usr/local/bin/dri-pg-backup.sh
+sudo ls -lh /var/backups/digi-room-inspect
+sudo tail -n 20 /var/log/dri-pg-backup.log
 ```
 
 ---
 
-## 8. Routine Operations & Updates
+## 14. Automatic SSL Certificate Renewal (Webroot + Docker Nginx)
 
-### View logs
+Because the existing certificate was originally issued with Certbot's `nginx` plugin, switch its renewal config to `--webroot` (using `/var/www/certbot`, served on port 80 by Docker Nginx) and reload Docker Nginx on deploy — **without reissuing the live certificate**:
+
 ```bash
+# 1. Reconfigure existing cert renewal to use webroot (preserves live cert; tests against staging)
+sudo certbot reconfigure --cert-name digiroominspect.duckdns.org --authenticator webroot --webroot-path /var/www/certbot
+
+# 2. Ensure renewal config does not still reference installer = nginx
+sudo cat /etc/letsencrypt/renewal/digiroominspect.duckdns.org.conf
+# If "installer = nginx" is present, remove or comment out that line:
+sudo sed -i 's/^installer = nginx/# installer = nginx/' /etc/letsencrypt/renewal/digiroominspect.duckdns.org.conf
+
+# 3. Add deploy hook to reload Docker Nginx cleanly (symlinked /etc/letsencrypt is mounted)
+sudo mkdir -p /etc/letsencrypt/renewal-hooks/deploy
+sudo tee /etc/letsencrypt/renewal-hooks/deploy/reload-dri-web.sh >/dev/null <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
 cd /opt/digi-room-inspect
-docker compose --env-file .env.prod -f infra/compose.prod.yaml logs -f --tail=100 api worker web
+docker compose --env-file .env.prod -f infra/compose.prod.yaml exec -T web nginx -s reload
+EOF
+sudo chmod +x /etc/letsencrypt/renewal-hooks/deploy/reload-dri-web.sh
+
+# 4. Verify automatic renewal dry-run & timer
+sudo certbot renew --cert-name digiroominspect.duckdns.org --dry-run
+systemctl status certbot.timer --no-pager
 ```
 
-### Deploy a new git commit
+---
+
+## 15. Routine Deployment Updates from `main`
+
 ```bash
 cd /opt/digi-room-inspect
-git pull
+git fetch origin
+git pull --ff-only origin main
 docker compose --env-file .env.prod -f infra/compose.prod.yaml build api worker web
 docker compose --env-file .env.prod -f infra/compose.prod.yaml run --rm api alembic upgrade head
 docker compose --env-file .env.prod -f infra/compose.prod.yaml up -d
+docker compose --env-file .env.prod -f infra/compose.prod.yaml ps
+curl -fsS https://digiroominspect.duckdns.org/api/v1/health/ready
+```
+
+---
+
+## 16. Troubleshooting Commands
+
+```bash
+cd /opt/digi-room-inspect
+
+# Service status & recent logs
+docker compose --env-file .env.prod -f infra/compose.prod.yaml ps
+docker compose --env-file .env.prod -f infra/compose.prod.yaml logs -f --tail=100 api worker web
+
+# Database & worker heartbeat check
+docker compose --env-file .env.prod -f infra/compose.prod.yaml exec -T db \
+  sh -c 'psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -c "SELECT * FROM worker_heartbeats;"'
+
+# Nginx config & TLS cert expiry check
+docker compose --env-file .env.prod -f infra/compose.prod.yaml exec -T web nginx -t
+sudo certbot certificates
+
+# Server resource usage (2 GB RAM / 60 GB SSD)
+free -h
+df -h
+docker system df
 ```
