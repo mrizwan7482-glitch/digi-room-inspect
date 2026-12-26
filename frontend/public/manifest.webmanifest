@@ -1,6 +1,7 @@
 {
   "name": "Home2 · Digi Room Inspect",
   "short_name": "Home2 Inspect",
+  "description": "Room & apartment quality inspection portal.",
   "id": "/",
   "start_url": "/",
   "display": "standalone",
