@@ -5,10 +5,17 @@ export class ApiError extends Error {
 
   constructor(status: number, code: string, message: string, fields: Record<string, string> = {}) {
     super(message);
+    this.name = "ApiError";
     this.status = status;
     this.code = code;
     this.fields = fields;
   }
+}
+
+export const DEFAULT_API_TIMEOUT_MS = 30_000;
+
+export interface ApiFetchOptions extends RequestInit {
+  timeoutMs?: number;
 }
 
 // Held ONLY in memory — never in localStorage or sessionStorage
@@ -24,35 +31,82 @@ export function getCsrfToken(): string | null {
 
 export async function apiFetch<T>(
   path: string,
-  options: RequestInit = {},
+  options: ApiFetchOptions = {},
 ): Promise<T> {
-  const method = (options.method || "GET").toUpperCase();
-  const headers = new Headers(options.headers || {});
+  const { timeoutMs = DEFAULT_API_TIMEOUT_MS, signal: externalSignal, ...init } = options;
+  const method = (init.method || "GET").toUpperCase();
+  const headers = new Headers(init.headers || {});
   const isMutation = !["GET", "HEAD", "OPTIONS"].includes(method);
 
   if (isMutation && memoryCsrfToken) {
     headers.set("X-CSRF-Token", memoryCsrfToken);
   }
   if (
-    options.body &&
-    !(options.body instanceof FormData) &&
+    init.body &&
+    !(init.body instanceof FormData) &&
     !headers.has("Content-Type")
   ) {
     headers.set("Content-Type", "application/json");
   }
 
-  const res = await fetch(`/api/v1${path}`, {
-    ...options,
-    method,
-    headers,
-    credentials: "same-origin",
-  });
+  const normalizedPath = path.startsWith("/") ? path : `/${path}`;
+  const controller = new AbortController();
+  let timedOut = false;
+
+  const onExternalAbort = () => controller.abort();
+  if (externalSignal) {
+    if (externalSignal.aborted) {
+      controller.abort();
+    } else {
+      externalSignal.addEventListener("abort", onExternalAbort, { once: true });
+    }
+  }
+
+  const timer =
+    Number.isFinite(timeoutMs) && timeoutMs > 0
+      ? setTimeout(() => {
+          timedOut = true;
+          controller.abort();
+        }, timeoutMs)
+      : undefined;
+
+  let res: Response;
+  try {
+    res = await fetch(`/api/v1${normalizedPath}`, {
+      ...init,
+      method,
+      headers,
+      credentials: "same-origin",
+      signal: controller.signal,
+    });
+  } catch (err) {
+    if (timedOut) {
+      throw new ApiError(0, "REQUEST_TIMEOUT", "Request timed out. Check your connection and try again.");
+    }
+    if (externalSignal?.aborted || (err instanceof DOMException && err.name === "AbortError")) {
+      throw new ApiError(0, "REQUEST_ABORTED", "Request was cancelled.");
+    }
+    throw new ApiError(0, "NETWORK_ERROR", "Unable to reach the server. Check your connection and try again.");
+  } finally {
+    if (timer !== undefined) {
+      clearTimeout(timer);
+    }
+    if (externalSignal) {
+      externalSignal.removeEventListener("abort", onExternalAbort);
+    }
+  }
 
   if (res.status === 204) {
     return undefined as T;
   }
 
-  const text = await res.text();
+  let text: string;
+  try {
+    text = await res.text();
+  } catch {
+    throw new ApiError(res.status, "NETWORK_ERROR", "Connection lost while reading the server response.");
+  }
+
   let data: unknown = null;
   if (text) {
     try {

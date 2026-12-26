@@ -19,7 +19,7 @@ import {
   Users,
 } from "lucide-react";
 import { useAuth } from "./lib/auth";
-import { BrandLogo, LoadingState } from "./components/Ui";
+import { BrandLogo, ErrorBanner, LoadingState } from "./components/Ui";
 import {
   ForgotPasswordPage,
   LoginPage,
@@ -42,6 +42,30 @@ import {
   InspectionVisitPage,
 } from "./features/inspections/InspectionVisitPage";
 
+function SessionCheckError({
+  message,
+  onRetry,
+}: {
+  message: string;
+  onRetry: () => void;
+}) {
+  return (
+    <div className="auth-page">
+      <div className="auth-card stack">
+        <ErrorBanner message={message} />
+        <div className="row" style={{ justifyContent: "space-between" }}>
+          <button type="button" className="btn btn-primary" onClick={onRetry}>
+            Retry
+          </button>
+          <Link to="/login" className="small">
+            Go to sign in
+          </Link>
+        </div>
+      </div>
+    </div>
+  );
+}
+
 function RequireAuth({
   role,
   children,
@@ -49,9 +73,12 @@ function RequireAuth({
   role?: "ADMIN" | "SUPERVISOR";
   children: ReactNode;
 }) {
-  const { user, loading } = useAuth();
+  const { user, loading, error, refresh } = useAuth();
   const location = useLocation();
   if (loading) return <div className="auth-page"><LoadingState label="Checking session..." /></div>;
+  if (!user && error) {
+    return <SessionCheckError message={error} onRetry={() => void refresh()} />;
+  }
   if (!user) {
     const next = encodeURIComponent(location.pathname + location.search);
     return <Navigate to={`/login?next=${next}`} replace />;
@@ -152,8 +179,11 @@ function SupervisorShell() {
 }
 
 function HomeRedirect() {
-  const { user, loading } = useAuth();
+  const { user, loading, error, refresh } = useAuth();
   if (loading) return <div className="auth-page"><LoadingState label="Loading..." /></div>;
+  if (!user && error) {
+    return <SessionCheckError message={error} onRetry={() => void refresh()} />;
+  }
   if (!user) return <Navigate to="/login" replace />;
   return <Navigate to={user.role === "ADMIN" ? "/admin" : "/app"} replace />;
 }

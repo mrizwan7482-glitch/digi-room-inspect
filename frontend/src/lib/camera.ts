@@ -1,4 +1,55 @@
+function validateJpegOptions(maxEdge: number, quality: number): void {
+  if (!Number.isFinite(maxEdge) || maxEdge <= 0) {
+    throw new RangeError("maxEdge must be a positive finite number.");
+  }
+  if (!Number.isFinite(quality) || quality <= 0 || quality > 1) {
+    throw new RangeError("quality must be a finite number in (0, 1].");
+  }
+}
+
+function fitWithinMaxEdge(width: number, height: number, maxEdge: number): { width: number; height: number } {
+  if (Math.max(width, height) <= maxEdge) {
+    return { width, height };
+  }
+  const scale = maxEdge / Math.max(width, height);
+  return {
+    width: Math.max(1, Math.round(width * scale)),
+    height: Math.max(1, Math.round(height * scale)),
+  };
+}
+
+async function encodeToJpegBlob(
+  source: CanvasImageSource,
+  width: number,
+  height: number,
+  quality: number,
+): Promise<Blob> {
+  const canvas = document.createElement("canvas");
+  canvas.width = width;
+  canvas.height = height;
+  try {
+    const ctx = canvas.getContext("2d");
+    if (!ctx) {
+      throw new Error("Could not initialize image canvas.");
+    }
+    ctx.drawImage(source, 0, 0, width, height);
+    return await new Promise<Blob>((resolve, reject) => {
+      canvas.toBlob(
+        (b) => (b ? resolve(b) : reject(new Error("Could not encode JPEG photo."))),
+        "image/jpeg",
+        quality,
+      );
+    });
+  } finally {
+    canvas.width = 0;
+    canvas.height = 0;
+  }
+}
+
 export async function startCamera(video: HTMLVideoElement): Promise<() => void> {
+  if (!video) {
+    throw new Error("Video element is required.");
+  }
   if (!window.isSecureContext || !navigator.mediaDevices?.getUserMedia) {
     throw new Error(
       "Camera requires a secure HTTPS site (or localhost on desktop). Open the secure site in a supported browser.",
@@ -8,7 +59,10 @@ export async function startCamera(video: HTMLVideoElement): Promise<() => void> 
     video: { facingMode: { ideal: "environment" } },
     audio: false,
   });
+  let stopped = false;
   const stop = () => {
+    if (stopped) return;
+    stopped = true;
     stream.getTracks().forEach((track) => track.stop());
     video.srcObject = null;
   };
@@ -48,33 +102,17 @@ export async function captureFrameToJpegBlob(
   maxEdge = 1600,
   quality = 0.82,
 ): Promise<{ blob: Blob; width: number; height: number }> {
+  validateJpegOptions(maxEdge, quality);
+  if (!video) {
+    throw new Error("Video element is required.");
+  }
   const vw = video.videoWidth;
   const vh = video.videoHeight;
   if (!vw || !vh) {
     throw new Error("Camera preview is not ready yet. Wait a second and try again.");
   }
-  let width = vw;
-  let height = vh;
-  if (Math.max(width, height) > maxEdge) {
-    const scale = maxEdge / Math.max(width, height);
-    width = Math.round(width * scale);
-    height = Math.round(height * scale);
-  }
-  const canvas = document.createElement("canvas");
-  canvas.width = width;
-  canvas.height = height;
-  const ctx = canvas.getContext("2d");
-  if (!ctx) {
-    throw new Error("Could not initialize image canvas.");
-  }
-  ctx.drawImage(video, 0, 0, width, height);
-  const blob = await new Promise<Blob>((resolve, reject) => {
-    canvas.toBlob(
-      (b) => (b ? resolve(b) : reject(new Error("Could not encode JPEG photo."))),
-      "image/jpeg",
-      quality,
-    );
-  });
+  const { width, height } = fitWithinMaxEdge(vw, vh, maxEdge);
+  const blob = await encodeToJpegBlob(video, width, height, quality);
   return { blob, width, height };
 }
 
@@ -83,41 +121,33 @@ export async function imageFileToJpegBlob(
   maxEdge = 1600,
   quality = 0.82,
 ): Promise<{ blob: Blob; width: number; height: number }> {
+  validateJpegOptions(maxEdge, quality);
+  if (!file || file.size <= 0) {
+    throw new Error("Captured photo appears empty. Try taking it again.");
+  }
+  if (file.type && !file.type.toLowerCase().startsWith("image/")) {
+    throw new Error("Only image files can be uploaded.");
+  }
   const objectUrl = URL.createObjectURL(file);
+  const img = new Image();
   try {
-    const img = await new Promise<HTMLImageElement>((resolve, reject) => {
-      const el = new Image();
-      el.onload = () => resolve(el);
-      el.onerror = () => reject(new Error("Could not read the captured photo. Try taking it again."));
-      el.src = objectUrl;
+    await new Promise<void>((resolve, reject) => {
+      img.onload = () => resolve();
+      img.onerror = () => reject(new Error("Could not read the captured photo. Try taking it again."));
+      img.src = objectUrl;
     });
-    let width = img.naturalWidth || img.width;
-    let height = img.naturalHeight || img.height;
-    if (!width || !height) {
+    const rawWidth = img.naturalWidth || img.width;
+    const rawHeight = img.naturalHeight || img.height;
+    if (!rawWidth || !rawHeight) {
       throw new Error("Captured photo appears empty. Try taking it again.");
     }
-    if (Math.max(width, height) > maxEdge) {
-      const scale = maxEdge / Math.max(width, height);
-      width = Math.round(width * scale);
-      height = Math.round(height * scale);
-    }
-    const canvas = document.createElement("canvas");
-    canvas.width = width;
-    canvas.height = height;
-    const ctx = canvas.getContext("2d");
-    if (!ctx) {
-      throw new Error("Could not initialize image canvas.");
-    }
-    ctx.drawImage(img, 0, 0, width, height);
-    const blob = await new Promise<Blob>((resolve, reject) => {
-      canvas.toBlob(
-        (b) => (b ? resolve(b) : reject(new Error("Could not encode JPEG photo."))),
-        "image/jpeg",
-        quality,
-      );
-    });
+    const { width, height } = fitWithinMaxEdge(rawWidth, rawHeight, maxEdge);
+    const blob = await encodeToJpegBlob(img, width, height, quality);
     return { blob, width, height };
   } finally {
+    img.onload = null;
+    img.onerror = null;
+    img.src = "";
     URL.revokeObjectURL(objectUrl);
   }
 }
