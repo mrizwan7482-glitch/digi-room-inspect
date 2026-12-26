@@ -128,12 +128,6 @@ def create_user(
     auth: AuthContext = Depends(require_admin_csrf),
     db: Session = Depends(get_db),
 ) -> dict:
-    if payload.role == "ADMIN" and not auth.user.is_super_admin:
-        raise AppError(
-            "FORBIDDEN",
-            "Only the Super Admin can create Admin accounts.",
-            status.HTTP_403_FORBIDDEN,
-        )
     norm = _normalize_identifier(payload.email, payload.role)
     existing = db.scalar(select(User).where(User.email == norm))
     if existing is not None:
@@ -191,10 +185,10 @@ def update_user(
     user = db.get(User, user_id)
     if user is None:
         raise AppError("NOT_FOUND", "User not found.", status.HTTP_404_NOT_FOUND)
-    if user.role == "ADMIN" and not auth.user.is_super_admin:
+    if user.is_super_admin and not auth.user.is_super_admin:
         raise AppError(
             "FORBIDDEN",
-            "Only the Super Admin can modify Admin accounts.",
+            "Only the Super Admin can modify the Super Admin account.",
             status.HTTP_403_FORBIDDEN,
         )
 
@@ -299,12 +293,6 @@ def delete_user(
         raise AppError(
             "FORBIDDEN",
             "The Super Admin account cannot be deleted.",
-            status.HTTP_403_FORBIDDEN,
-        )
-    if user.role == "ADMIN" and not auth.user.is_super_admin:
-        raise AppError(
-            "FORBIDDEN",
-            "Only the Super Admin can delete Admin accounts.",
             status.HTTP_403_FORBIDDEN,
         )
 
@@ -476,10 +464,10 @@ def resend_invite(
     user = db.get(User, user_id)
     if user is None:
         raise AppError("NOT_FOUND", "User not found.", status.HTTP_404_NOT_FOUND)
-    if user.role == "ADMIN" and not auth.user.is_super_admin:
+    if user.is_super_admin and not auth.user.is_super_admin:
         raise AppError(
             "FORBIDDEN",
-            "Only the Super Admin can send password reset links to Admin accounts.",
+            "Only the Super Admin can send a password reset link to the Super Admin account.",
             status.HTTP_403_FORBIDDEN,
         )
     if not user.active:
@@ -516,10 +504,10 @@ def send_verification_email(
     user = db.get(User, user_id)
     if user is None:
         raise AppError("NOT_FOUND", "User not found.", status.HTTP_404_NOT_FOUND)
-    if user.role == "ADMIN" and not auth.user.is_super_admin and user.id != auth.user.id:
+    if user.is_super_admin and not auth.user.is_super_admin and user.id != auth.user.id:
         raise AppError(
             "FORBIDDEN",
-            "Only the Super Admin can send verification emails for other Admins.",
+            "Only the Super Admin can send verification emails for the Super Admin account.",
             status.HTTP_403_FORBIDDEN,
         )
     if not user.active:

@@ -209,7 +209,7 @@ export function UsersPage() {
             <label htmlFor="u-role">Role</label>
             <select id="u-role" className="select" value={role} onChange={(e) => setRole(e.target.value as "SUPERVISOR" | "ADMIN")}>
               <option value="SUPERVISOR">Supervisor</option>
-              {isSuperAdmin && <option value="ADMIN">Admin</option>}
+              <option value="ADMIN">Admin</option>
             </select>
           </div>
           <div className="field">
@@ -398,7 +398,7 @@ export function UsersPage() {
                 </td>
                 <td>
                   <div className="row">
-                    {(u.role !== "ADMIN" || isSuperAdmin) && (
+                    {(!u.is_super_admin || isSuperAdmin) && (
                       <button
                         type="button"
                         className="btn btn-sm"
@@ -411,7 +411,7 @@ export function UsersPage() {
                         Edit
                       </button>
                     )}
-                    {u.active && u.role === "ADMIN" && !u.verified && (isSuperAdmin || u.id === currentUser?.id) && (
+                    {u.active && u.role === "ADMIN" && !u.verified && (!u.is_super_admin || isSuperAdmin || u.id === currentUser?.id) && (
                       <button
                         type="button"
                         className="btn btn-primary btn-sm"
@@ -421,12 +421,12 @@ export function UsersPage() {
                         Send verify link
                       </button>
                     )}
-                    {u.active && u.role === "ADMIN" && isSuperAdmin && (
+                    {u.active && u.role === "ADMIN" && (!u.is_super_admin || isSuperAdmin) && (
                       <button type="button" className="btn btn-sm" onClick={() => setResetTarget(u)}>
                         Send password reset link
                       </button>
                     )}
-                    {u.id !== currentUser?.id && (u.role !== "ADMIN" || isSuperAdmin) && (
+                    {u.id !== currentUser?.id && (!u.is_super_admin || isSuperAdmin) && (
                       <>
                         <button
                           type="button"

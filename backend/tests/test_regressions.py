@@ -608,20 +608,19 @@ def test_single_super_admin_permissions(db_session, make_client):
     mgr_list = mgr_c.get("/api/v1/users").json()["items"]
     assert all(u["email"] != "super@example.test" for u in mgr_list)
 
-    # Regular Admin CANNOT create or edit/deactivate Admin accounts
-    assert (
-        mgr_c.post(
-            "/api/v1/users",
-            headers={"X-CSRF-Token": mgr_csrf},
-            json={"name": "New Admin", "email": "newadmin@example.test", "role": "ADMIN"},
-        ).status_code
-        == 403
-    )
+    # Regular Admin CANNOT edit, delete, or send reset link to the Super Admin account
     assert (
         mgr_c.patch(
             f"/api/v1/users/{super_admin.id}",
             headers={"X-CSRF-Token": mgr_csrf},
             json={"name": "Hacked"},
+        ).status_code
+        == 403
+    )
+    assert (
+        mgr_c.delete(
+            f"/api/v1/users/{super_admin.id}",
+            headers={"X-CSRF-Token": mgr_csrf},
         ).status_code
         == 403
     )
@@ -633,7 +632,7 @@ def test_single_super_admin_permissions(db_session, make_client):
         == 403
     )
 
-    # Regular Admin CAN still create Supervisor accounts (username + password)
+    # Regular Admin CAN create both Supervisor and Admin accounts
     sup_r = mgr_c.post(
         "/api/v1/users",
         headers={"X-CSRF-Token": mgr_csrf},
@@ -646,10 +645,53 @@ def test_single_super_admin_permissions(db_session, make_client):
     )
     assert sup_r.status_code == 201, sup_r.text
 
+    mgr_created_admin = mgr_c.post(
+        "/api/v1/users",
+        headers={"X-CSRF-Token": mgr_csrf},
+        json={
+            "name": "Manager Created Admin",
+            "email": "mgr_admin@example.test",
+            "role": "ADMIN",
+            "password": "AdminPassword123!",
+        },
+    )
+    assert mgr_created_admin.status_code == 201, mgr_created_admin.text
+
+    # Regular Admin CANNOT deactivate or delete their own account
+    mgr_me = mgr_c.get("/api/v1/auth/me").json()["user"]
+    self_deact = mgr_c.patch(
+        f"/api/v1/users/{mgr_me['id']}",
+        headers={"X-CSRF-Token": mgr_csrf},
+        json={"active": False},
+    )
+    assert self_deact.status_code == 409
+    assert self_deact.json()["code"] == "CANNOT_DEACTIVATE_SELF"
+    self_del = mgr_c.delete(
+        f"/api/v1/users/{mgr_me['id']}",
+        headers={"X-CSRF-Token": mgr_csrf},
+    )
+    assert self_del.status_code == 409
+    assert self_del.json()["code"] == "CANNOT_DELETE_SELF"
+
     # Super Admin CAN create, edit, and deactivate Admin accounts
     sup_c = make_client()
     me, sup_csrf = login_client(sup_c, "super@example.test", "SuperPassword123!")
     assert me["is_super_admin"] is True
+    assert (
+        sup_c.patch(
+            f"/api/v1/users/{me['id']}",
+            headers={"X-CSRF-Token": sup_csrf},
+            json={"active": False},
+        ).status_code
+        == 409
+    )
+    assert (
+        sup_c.delete(
+            f"/api/v1/users/{me['id']}",
+            headers={"X-CSRF-Token": sup_csrf},
+        ).status_code
+        == 409
+    )
 
     created_admin = sup_c.post(
         "/api/v1/users",
