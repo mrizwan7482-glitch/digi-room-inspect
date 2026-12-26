@@ -3,7 +3,6 @@ from __future__ import annotations
 import argparse
 import contextlib
 import getpass
-import re
 import sys
 
 from sqlalchemy import delete, select, text
@@ -31,6 +30,12 @@ from app.models import (
     Roster,
     Shift,
     User,
+)
+from app.seed_inventory import (
+    PROPERTY_ROOM_SEED,
+)
+from app.seed_inventory import (
+    floor_from_room_number as _floor_from_room_number,
 )
 from app.services.auth import issue_account_token
 from app.services.checklist import (
@@ -261,125 +266,6 @@ def cmd_cleanup_photos(args: argparse.Namespace) -> None:
         f"skipped_unsafe={result.get('skipped_unsafe', 0)}, "
         f"freed={mb:.2f} MiB"
     )
-
-
-def _floor_from_room_number(number: str) -> str:
-    match = re.search(r"(\d+)", number)
-    if not match:
-        return "1"
-    digits = match.group(1)
-    if len(digits) >= 3:
-        return digits[:-2]
-    return "1"
-
-
-# Entry tuple: (number, sub_rooms, wing_or_none, floor_override_or_none)
-SeedRoomSpec = tuple[str, list[str], str | None, str | None]
-
-PROPERTY_ROOM_SEED: dict[str, list[tuple[str, list[SeedRoomSpec]]]] = {
-    "H2SUITES": [
-        (
-            "BHK2_STD",
-            [
-                ("F.102", ["103", "104"], "A Wing", None),
-                ("F.202", ["203", "204"], "A Wing", None),
-                ("F.302", ["303", "304"], "A Wing", None),
-                ("F.402", ["403", "404"], "A Wing", None),
-                ("F.502", ["503", "504"], "A Wing", None),
-                ("F.602", ["603", "604"], "A Wing", None),
-            ],
-        ),
-        (
-            "BHK2_PREM",
-            [
-                ("F.101", ["101", "102"], "A Wing", None),
-                ("F.201", ["201", "202"], "A Wing", None),
-            ],
-        ),
-        (
-            "BHK1",
-            [
-                ("R.302", [], "A Wing", None),
-                ("R.402", [], "A Wing", None),
-                ("R.502", [], "A Wing", None),
-            ],
-        ),
-        (
-            "SUITE",
-            [
-                ("R.301", [], "A Wing", None),
-                ("R.401", [], "A Wing", None),
-                ("R.501", [], "A Wing", None),
-            ],
-        ),
-        (
-            "DELUXE",
-            [
-                ("R.601", [], "A Wing", None),
-                ("R.602", [], "A Wing", None),
-            ],
-        ),
-        (
-            "STUDIO",
-            [
-                (f"1{fl}0{unit}", [], "B Wing", str(fl))
-                for fl in range(1, 7)
-                for unit in (1, 2)
-            ],
-        ),
-    ],
-    "H2RESIDENCY": [
-        (
-            "BHK2",
-            [
-                ("F.102", ["102 A", "102 B"], None, None),
-                ("F.201", ["201 A", "201 B"], None, None),
-                ("F.301", ["301 A", "301 B"], None, None),
-                ("F.302", ["302 A", "302 B"], None, None),
-                ("F.401", ["401 A", "401 B"], None, None),
-                ("F.501", ["501 A", "501 B"], None, None),
-                ("F.602", ["602 A", "602 B"], None, None),
-                ("F.701", ["701 A", "701 B"], None, None),
-                ("F.702", ["702 A", "702 B"], None, None),
-                ("F.802", ["802 A", "802 B"], None, None),
-            ],
-        ),
-        (
-            "BHK3",
-            [
-                ("F.803", ["803 A", "803 B", "803 C"], None, None),
-                ("F.903", ["903 A", "903 B", "903 C"], None, None),
-            ],
-        ),
-        (
-            "STUDIO",
-            [
-                (n, [], None, None)
-                for n in (
-                    "R.203",
-                    "R.204",
-                    "R.205",
-                    "R.303",
-                    "R.304",
-                    "R.305",
-                    "R.403",
-                    "R.404",
-                    "R.405",
-                    "R.503",
-                    "R.504",
-                    "R.505",
-                    "R.603",
-                    "R.604",
-                    "R.605",
-                    "R.1002",
-                    "R.1003",
-                )
-            ],
-        ),
-        ("SUITE", [("R.1001", [], None, None)]),
-        ("DELUXE", [("R.703 A", [], None, None), ("R.703 B", [], None, None)]),
-    ],
-}
 
 
 def cmd_reset_seed_properties(args: argparse.Namespace) -> None:
