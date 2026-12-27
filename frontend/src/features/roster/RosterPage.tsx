@@ -2,7 +2,16 @@ import { useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link, useSearchParams } from "react-router-dom";
 import { apiFetch, apiJson, ApiError } from "../../lib/api";
-import { ConfirmModal, ErrorBanner, fmtLocalTime, LoadingState, StatusBadge } from "../../components/Ui";
+import {
+  ConfirmModal,
+  ErrorBanner,
+  fmtLocalTime,
+  LoadingState,
+  readSessionPref,
+  resolvePropertyId,
+  StatusBadge,
+  writeSessionPref,
+} from "../../components/Ui";
 
 interface RosterItem {
   id: string;
@@ -31,6 +40,7 @@ export function RosterPage() {
   const [restoreSelected, setRestoreSelected] = useState<string[]>([]);
   const [search, setSearch] = useState("");
   const [roomTypeFilter, setRoomTypeFilter] = useState("");
+  const [savedPropId, setSavedPropId] = useState(() => readSessionPref("roster_property_id"));
   const statusFilter = params.get("status") || "";
 
   const { data: propsData } = useQuery({
@@ -38,7 +48,8 @@ export function RosterPage() {
     queryFn: () => apiFetch<{ items: { id: string; name: string; code: string; local_date: string }[] }>("/properties"),
   });
   const props = propsData?.items || [];
-  const propertyId = params.get("property_id") || props[0]?.id || "";
+  const urlPropId = params.get("property_id");
+  const propertyId = resolvePropertyId(props, urlPropId || savedPropId, props[0]?.id || "");
   const workDate = params.get("date") || "";
 
   const { data: rosterData, isLoading } = useQuery({
@@ -109,7 +120,18 @@ export function RosterPage() {
           <p>Review room status, submitted inspections, exclusions, and open drafts.</p>
         </div>
         <div className="row" style={{ flexWrap: "wrap", gap: "0.55rem" }}>
-          <select className="select" aria-label="Property" value={propertyId} onChange={(e) => setParam("property_id", e.target.value)} style={{ width: "auto" }}>
+          <select
+            className="select"
+            aria-label="Property"
+            value={propertyId}
+            onChange={(e) => {
+              const nextId = e.target.value;
+              setSavedPropId(nextId);
+              writeSessionPref("roster_property_id", nextId);
+              setParam("property_id", nextId);
+            }}
+            style={{ width: "auto" }}
+          >
             {props.map((p) => (
               <option key={p.id} value={p.id}>{p.name}</option>
             ))}

@@ -2,7 +2,17 @@ import { useState, type FormEvent } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link, useParams } from "react-router-dom";
 import { apiFetch, apiJson, ApiError } from "../../lib/api";
-import { ErrorBanner, fmtDate, fmtLocalTime, LoadingState, StatusBadge } from "../../components/Ui";
+import {
+  ErrorBanner,
+  fmtDate,
+  fmtLocalTime,
+  LoadingState,
+  readSessionPref,
+  resolvePropertyId,
+  StatusBadge,
+  todayIsoDate,
+  writeSessionPref,
+} from "../../components/Ui";
 
 interface AdminUserRow {
   id: string;
@@ -45,7 +55,7 @@ interface ReportRow {
 export function ReportsPage() {
   const { reportId } = useParams();
   const qc = useQueryClient();
-  const [propertyId, setPropertyId] = useState("");
+  const [propertyId, setPropertyId] = useState(() => readSessionPref("reports_property_id"));
   const [workDate, setWorkDate] = useState("");
   const [resendReason, setResendReason] = useState("");
   const [error, setError] = useState<string | null>(null);
@@ -60,9 +70,15 @@ export function ReportsPage() {
 
   const { data: propsData } = useQuery({
     queryKey: ["properties"],
-    queryFn: () => apiFetch<{ items: { id: string; name: string; code: string; local_date: string }[] }>("/properties"),
+    queryFn: () =>
+      apiFetch<{ items: { id: string; name: string; code: string; local_date: string; timezone?: string }[] }>(
+        "/properties",
+      ),
   });
-  const activePropId = propertyId || propsData?.items[0]?.id || "";
+  const propsList = propsData?.items || [];
+  const activePropId = resolvePropertyId(propsList, propertyId, propsList[0]?.id || "");
+  const activeProp = propsList.find((p) => p.id === activePropId);
+  const effectiveWorkDate = workDate || activeProp?.local_date || todayIsoDate(activeProp?.timezone);
 
   const { data: singleReport } = useQuery({
     queryKey: ["report", reportId],
@@ -96,7 +112,7 @@ export function ReportsPage() {
     mutationFn: () =>
       apiJson(`/properties/${activePropId}/reports`, "POST", {
         kind: "DAILY",
-        work_date: workDate || propsData?.items.find((p) => p.id === activePropId)?.local_date,
+        work_date: effectiveWorkDate,
         force_new_revision: true,
       }),
     onSuccess: () => {
@@ -224,12 +240,21 @@ export function ReportsPage() {
           <p>Download daily PDFs, check generation state separately from email delivery.</p>
         </div>
         <div className="row">
-          <select className="select" value={activePropId} onChange={(e) => setPropertyId(e.target.value)} style={{ width: "auto" }}>
+          <select
+            className="select"
+            value={activePropId}
+            onChange={(e) => {
+              const nextId = e.target.value;
+              setPropertyId(nextId);
+              writeSessionPref("reports_property_id", nextId);
+            }}
+            style={{ width: "auto" }}
+          >
             {(propsData?.items || []).map((p) => (
               <option key={p.id} value={p.id}>{p.name}</option>
             ))}
           </select>
-          <input type="date" className="input" value={workDate} onChange={(e) => setWorkDate(e.target.value)} style={{ width: "auto" }} />
+          <input type="date" className="input" aria-label="Work date" value={effectiveWorkDate} onChange={(e) => setWorkDate(e.target.value)} style={{ width: "auto" }} />
           <button type="button" className="btn btn-primary" disabled={!activePropId || generateMut.isPending} onClick={() => generateMut.mutate()}>
             Generate daily PDF
           </button>

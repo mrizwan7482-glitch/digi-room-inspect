@@ -3,7 +3,14 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Eye, EyeOff } from "lucide-react";
 import { apiFetch, apiJson, ApiError } from "../../lib/api";
 import { useAuth } from "../../lib/auth";
-import { ConfirmModal, ErrorBanner, LoadingState } from "../../components/Ui";
+import {
+  ConfirmModal,
+  ErrorBanner,
+  LoadingState,
+  readSessionPref,
+  resolvePropertyId,
+  writeSessionPref,
+} from "../../components/Ui";
 import { AuditLogSection } from "../reports/AuditSettingsPage";
 
 interface UserRow {
@@ -41,7 +48,7 @@ export function UsersPage() {
   const [search, setSearch] = useState("");
   const [roleFilter, setRoleFilter] = useState("");
   const [statusFilter, setStatusFilter] = useState("");
-  const [propFilter, setPropFilter] = useState("");
+  const [propFilter, setPropFilter] = useState(() => readSessionPref("users_property_id"));
 
   const { data, isLoading } = useQuery({
     queryKey: ["users"],
@@ -52,6 +59,7 @@ export function UsersPage() {
     queryKey: ["properties"],
     queryFn: () => apiFetch<{ items: { id: string; name: string; code: string }[] }>("/properties"),
   });
+  const activePropFilter = resolvePropertyId(propsData?.items || [], propFilter, "");
 
   const toggleAssignProp = (id: string) => {
     setAssignProps((curr) =>
@@ -319,8 +327,12 @@ export function UsersPage() {
         <select
           className="select"
           aria-label="Filter by property"
-          value={propFilter}
-          onChange={(e) => setPropFilter(e.target.value)}
+          value={activePropFilter}
+          onChange={(e) => {
+            const nextId = e.target.value;
+            setPropFilter(nextId);
+            writeSessionPref("users_property_id", nextId);
+          }}
           style={{ width: "auto" }}
         >
           <option value="">All properties</option>
@@ -348,8 +360,8 @@ export function UsersPage() {
                 if (roleFilter && u.role !== roleFilter) return false;
                 if (statusFilter === "ACTIVE" && !u.active) return false;
                 if (statusFilter === "INACTIVE" && u.active) return false;
-                if (propFilter) {
-                  if (u.role === "SUPERVISOR" && !u.assignments.some((a) => a.property_id === propFilter)) {
+                if (activePropFilter) {
+                  if (u.role === "SUPERVISOR" && !u.assignments.some((a) => a.property_id === activePropFilter)) {
                     return false;
                   }
                 }

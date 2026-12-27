@@ -7,10 +7,10 @@ import pytest
 from sqlalchemy import text
 from sqlalchemy.exc import DBAPIError
 
-from app.core.clock import set_clock_override
+from app.core.clock import local_date_for, now_utc, set_clock_override
 from app.core.config import get_settings
 from app.core.security import digest_token
-from app.models import ReportRecipient, SessionRecord
+from app.models import AuditEvent, Report, ReportRecipient, SessionRecord
 from app.worker import run_worker_tick
 from tests.conftest import login_client, make_synthetic_jpeg, seed_user
 
@@ -999,6 +999,58 @@ def test_seven_day_session_lifecycle(db_session, make_client, monkeypatch):
         assert replay_resp.status_code == 401
     finally:
         get_settings.cache_clear()
+
+
+def test_supervisor_on_demand_pdf_60_day_window_and_audit(db_session, make_client):
+    _, sup1, sup2, ac, ac_csrf, prop, _, _ = _setup_basic_property(db_session, make_client)
+    other_prop = ac.post(
+        "/api/v1/properties",
+        headers={"X-CSRF-Token": ac_csrf},
+        json={"code": "OTHER", "name": "Other Inn", "kind": "HOTEL", "timezone": "Asia/Kolkata", "send_at_local": "00:05"},
+    ).json()["property"]
+
+    sup_c = make_client()
+    login_client(sup_c, "sup1@example.test", "SupPassword123!")
+
+    today_ist = local_date_for(now_utc(), "Asia/Kolkata")
+
+    # 1. Assigned supervisor downloads today's PDF on demand without creating Report rows
+    r_today = sup_c.get(f"/api/v1/properties/{prop['id']}/daily-pdf")
+    assert r_today.status_code == 200
+    assert r_today.headers["content-type"] == "application/pdf"
+    assert r_today.content.startswith(b"%PDF-")
+    assert "attachment;" in r_today.headers.get("content-disposition", "")
+    assert db_session.query(Report).count() == 0
+
+    # Download action is recorded in audit_events
+    ev = (
+        db_session.query(AuditEvent)
+        .filter_by(actor_id=sup1.id, action="report.downloaded")
+        .one()
+    )
+    assert ev.details_json["scope"] == "on_demand_daily"
+    assert ev.details_json["work_date"] == today_ist.isoformat()
+
+    # 2. Exactly 60 days ago is allowed; 61 days ago and future dates are rejected
+    d_60 = (today_ist - timedelta(days=60)).isoformat()
+    r_60 = sup_c.get(f"/api/v1/properties/{prop['id']}/daily-pdf?work_date={d_60}")
+    assert r_60.status_code == 200
+    assert r_60.content.startswith(b"%PDF-")
+    assert db_session.query(Report).count() == 0
+
+    d_61 = (today_ist - timedelta(days=61)).isoformat()
+    r_61 = sup_c.get(f"/api/v1/properties/{prop['id']}/daily-pdf?work_date={d_61}")
+    assert r_61.status_code == 422
+    assert r_61.json()["code"] == "DATE_OUT_OF_RANGE"
+
+    d_future = (today_ist + timedelta(days=1)).isoformat()
+    r_future = sup_c.get(f"/api/v1/properties/{prop['id']}/daily-pdf?work_date={d_future}")
+    assert r_future.status_code == 422
+    assert r_future.json()["code"] == "INVALID_SCOPE"
+
+    # 3. Unassigned property is denied with 404
+    assert sup_c.get(f"/api/v1/properties/{other_prop['id']}/daily-pdf").status_code == 404
+    assert sup2.id != sup1.id
 
 
 

@@ -52,9 +52,17 @@ function cancelUnlockedBody(res: Response): void {
   }
 }
 
-async function readStreamText(body: ReadableStream<Uint8Array>, signal: AbortSignal): Promise<string> {
+function parseFilenameHeader(disposition: string | null): string | null {
+  if (!disposition) return null;
+  const match = /filename="?([^";]+)"?/i.exec(disposition);
+  return match ? match[1].trim() : null;
+}
+
+async function readStreamChunks(
+  body: ReadableStream<Uint8Array>,
+  signal: AbortSignal,
+): Promise<Uint8Array[]> {
   const reader = body.getReader();
-  const decoder = new TextDecoder();
   let aborted = false;
   let onAbort: (() => void) | undefined;
 
@@ -70,11 +78,10 @@ async function readStreamText(body: ReadableStream<Uint8Array>, signal: AbortSig
       signal.addEventListener("abort", onAbort, { once: true });
     }
   });
-  // Suppress unhandled rejection if stream completes synchronously before abortPromise is awaited
   abortPromise.catch(() => {});
 
   try {
-    let result = "";
+    const chunks: Uint8Array[] = [];
     while (true) {
       const readPromise = reader.read();
       readPromise.catch(() => {});
@@ -83,11 +90,10 @@ async function readStreamText(body: ReadableStream<Uint8Array>, signal: AbortSig
         throw new DOMException("The operation was aborted.", "AbortError");
       }
       if (chunk.done) {
-        result += decoder.decode();
-        return result;
+        return chunks;
       }
       if (chunk.value) {
-        result += decoder.decode(chunk.value, { stream: true });
+        chunks.push(chunk.value);
       }
     }
   } finally {
@@ -98,6 +104,49 @@ async function readStreamText(body: ReadableStream<Uint8Array>, signal: AbortSig
       reader.releaseLock();
     } catch {
       // Ignore if stream is already closed or cancelled
+    }
+  }
+}
+
+async function readStreamText(body: ReadableStream<Uint8Array>, signal: AbortSignal): Promise<string> {
+  const chunks = await readStreamChunks(body, signal);
+  const decoder = new TextDecoder();
+  let result = "";
+  for (const chunk of chunks) {
+    result += decoder.decode(chunk, { stream: true });
+  }
+  result += decoder.decode();
+  return result;
+}
+
+async function readResponseBlob(res: Response, signal: AbortSignal): Promise<Blob> {
+  if (signal.aborted) {
+    cancelUnlockedBody(res);
+    throw new DOMException("The operation was aborted.", "AbortError");
+  }
+  const body = res.body as ReadableStream<Uint8Array> | null | undefined;
+  if (body && typeof body.getReader === "function") {
+    const chunks = await readStreamChunks(body, signal);
+    const parts: BlobPart[] = chunks.map((c) => new Uint8Array(c));
+    return new Blob(parts, { type: res.headers.get("content-type") || "application/octet-stream" });
+  }
+  const blobPromise = res.blob();
+  blobPromise.catch(() => {});
+  let onAbort: (() => void) | undefined;
+  try {
+    return await Promise.race([
+      blobPromise,
+      new Promise<never>((_resolve, reject) => {
+        onAbort = () => {
+          cancelUnlockedBody(res);
+          reject(new DOMException("The operation was aborted.", "AbortError"));
+        };
+        signal.addEventListener("abort", onAbort, { once: true });
+      }),
+    ]);
+  } finally {
+    if (onAbort) {
+      signal.removeEventListener("abort", onAbort);
     }
   }
 }
@@ -258,4 +307,109 @@ export function apiJson<T>(
     body: body !== undefined ? JSON.stringify(body) : undefined,
     headers: extraHeaders,
   });
+}
+
+export async function apiDownload(
+  path: string,
+  options: ApiFetchOptions = {},
+): Promise<{ blob: Blob; filename: string | null }> {
+  const { timeoutMs = 60_000, signal: externalSignal, ...init } = options;
+  const method = (init.method || "GET").toUpperCase();
+  const headers = new Headers(init.headers || {});
+  const normalizedPath = path.startsWith("/") ? path : `/${path}`;
+  const controller = new AbortController();
+  let timedOut = false;
+
+  const onExternalAbort = () => controller.abort();
+  if (externalSignal) {
+    if (externalSignal.aborted) {
+      controller.abort();
+    } else {
+      externalSignal.addEventListener("abort", onExternalAbort, { once: true });
+    }
+  }
+
+  const timer =
+    Number.isFinite(timeoutMs) && timeoutMs > 0
+      ? setTimeout(() => {
+          timedOut = true;
+          controller.abort();
+        }, timeoutMs)
+      : undefined;
+
+  try {
+    let res: Response;
+    try {
+      res = await fetch(`/api/v1${normalizedPath}`, {
+        ...init,
+        method,
+        headers,
+        credentials: "same-origin",
+        signal: controller.signal,
+      });
+    } catch (err) {
+      throw mapFetchFailure(
+        err,
+        timedOut,
+        externalSignal,
+        0,
+        "Unable to reach the server. Check your connection and try again.",
+      );
+    }
+
+    if (!res.ok) {
+      let text = "";
+      try {
+        text = await readResponseText(res, controller.signal);
+      } catch (err) {
+        throw mapFetchFailure(
+          err,
+          timedOut,
+          externalSignal,
+          res.status,
+          "Connection lost while reading the server response.",
+        );
+      }
+      let data: unknown = null;
+      if (text) {
+        try {
+          data = JSON.parse(text);
+        } catch {
+          data = text;
+        }
+      }
+      const obj = (typeof data === "object" && data !== null ? data : {}) as {
+        code?: string;
+        message?: string;
+        fields?: Record<string, string>;
+      };
+      throw new ApiError(
+        res.status,
+        obj.code || "HTTP_ERROR",
+        obj.message || `Request failed (${res.status})`,
+        obj.fields || {},
+      );
+    }
+
+    try {
+      const blob = await readResponseBlob(res, controller.signal);
+      const filename = parseFilenameHeader(res.headers?.get("content-disposition") ?? null);
+      return { blob, filename };
+    } catch (err) {
+      throw mapFetchFailure(
+        err,
+        timedOut,
+        externalSignal,
+        res.status,
+        "Connection lost while downloading the file.",
+      );
+    }
+  } finally {
+    if (timer !== undefined) {
+      clearTimeout(timer);
+    }
+    if (externalSignal) {
+      externalSignal.removeEventListener("abort", onExternalAbort);
+    }
+  }
 }

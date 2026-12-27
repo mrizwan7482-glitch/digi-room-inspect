@@ -1,9 +1,11 @@
 from __future__ import annotations
 
 import base64
+import threading
 import uuid
 from datetime import date, datetime, timedelta
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 from zoneinfo import ZoneInfo
 
@@ -51,6 +53,11 @@ jinja_env = Environment(
 )
 
 RETRY_DELAYS_MINUTES = [1, 5, 15, 60]
+_PDF_RENDER_LOCK = threading.Lock()
+
+
+class PhotoExpiredError(RuntimeError):
+    pass
 
 
 def _fmt_local(dt: datetime | None, tz_name: str) -> str:
@@ -550,7 +557,7 @@ def _render_html_to_pdf(html: str) -> bytes:
     """Render self-contained HTML to A4 PDF using Playwright Chromium with outbound blocked."""
     from playwright.sync_api import sync_playwright
 
-    with sync_playwright() as p:
+    with _PDF_RENDER_LOCK, sync_playwright() as p:
         browser = p.chromium.launch(
             headless=True,
             args=["--disable-dev-shm-usage"],
@@ -583,12 +590,11 @@ def _render_html_to_pdf(html: str) -> bytes:
             browser.close()
 
 
-def render_report_pdfs(snapshot: dict[str, Any]) -> tuple[bytes, bytes]:
-    """Load private evidence thumbnails, embed as data URIs, and render full + summary PDFs."""
+def _build_report_render_context(snapshot: dict[str, Any]) -> dict[str, Any]:
+    """Load private evidence thumbnails and embed them as data URIs for template rendering."""
     storage = get_storage()
     settings = get_settings()
 
-    # Clone visit list with embedded base64 thumbnails — fail loudly on missing evidence!
     render_ctx = dict(snapshot)
     visits_with_images: list[dict[str, Any]] = []
     for v in snapshot.get("visits", []):
@@ -612,6 +618,12 @@ def render_report_pdfs(snapshot: dict[str, Any]) -> tuple[bytes, bytes]:
     render_ctx["app_report_url"] = (
         f"{settings.public_base_url.rstrip('/')}/admin/reports/{snapshot['report_id']}"
     )
+    return render_ctx
+
+
+def render_report_pdfs(snapshot: dict[str, Any]) -> tuple[bytes, bytes]:
+    """Render full + summary PDFs for a persisted Report record."""
+    render_ctx = _build_report_render_context(snapshot)
 
     full_html = jinja_env.get_template("report_pdf.html").render(**render_ctx)
     summary_html = jinja_env.get_template("report_summary_pdf.html").render(**render_ctx)
@@ -619,6 +631,51 @@ def render_report_pdfs(snapshot: dict[str, Any]) -> tuple[bytes, bytes]:
     full_pdf = _render_html_to_pdf(full_html)
     summary_pdf = _render_html_to_pdf(summary_html)
     return full_pdf, summary_pdf
+
+
+def render_daily_pdf_on_demand(
+    db: Session,
+    prop: Property,
+    work_date: date,
+) -> tuple[bytes, str]:
+    """Render a daily PDF in memory without creating Report rows or storing files on disk."""
+    has_expired = db.scalar(
+        select(Photo.id)
+        .join(Inspection, Inspection.id == Photo.inspection_id)
+        .where(
+            Inspection.property_id == prop.id,
+            Inspection.work_date == work_date,
+            Inspection.state == "SUBMITTED",
+            Photo.state == "EXPIRED",
+        )
+        .limit(1)
+    )
+    if has_expired is not None:
+        raise PhotoExpiredError(
+            "Evidence photos for this date have expired after retention cleanup."
+        )
+
+    transient_report = SimpleNamespace(
+        id=uuid.uuid4(),
+        property_id=prop.id,
+        kind="DAILY",
+        work_date=work_date,
+        revision=1,
+        revision_reason=None,
+    )
+    snapshot = build_report_snapshot(db, transient_report)  # type: ignore[arg-type]
+    try:
+        render_ctx = _build_report_render_context(snapshot)
+    except RuntimeError as exc:
+        if "Missing evidence photo" in str(exc):
+            raise PhotoExpiredError(
+                "Evidence photos for this date are no longer available."
+            ) from exc
+        raise
+    full_html = jinja_env.get_template("report_pdf.html").render(**render_ctx)
+    pdf_bytes = _render_html_to_pdf(full_html)
+    filename = build_report_filename(prop, "DAILY", work_date.isoformat(), 1)
+    return pdf_bytes, filename
 
 
 def execute_build_report(db: Session, report_id: uuid.UUID) -> Report:

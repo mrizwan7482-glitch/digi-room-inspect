@@ -139,3 +139,58 @@ export function fmtLocalTime(iso: string | null | undefined): string {
 export function fmtPct(val: number | null | undefined): string {
   return val === null || val === undefined ? "—" : `${val}%`;
 }
+
+/** Return today's YYYY-MM-DD calendar date in `timeZone` or the local timezone. */
+export function todayIsoDate(timeZone?: string): string {
+  const now = new Date();
+  if (timeZone) {
+    try {
+      return new Intl.DateTimeFormat("en-CA", {
+        timeZone,
+        year: "numeric",
+        month: "2-digit",
+        day: "2-digit",
+      }).format(now);
+    } catch {
+      // Fall back to local calendar date below.
+    }
+  }
+  const yyyy = now.getFullYear();
+  const mm = String(now.getMonth() + 1).padStart(2, "0");
+  const dd = String(now.getDate()).padStart(2, "0");
+  return `${yyyy}-${mm}-${dd}`;
+}
+
+const SESSION_PREF_PREFIX = "digi_inspect:";
+
+export function readSessionPref(key: string): string {
+  try {
+    return window.sessionStorage.getItem(`${SESSION_PREF_PREFIX}${key}`) || "";
+  } catch {
+    return "";
+  }
+}
+
+export function writeSessionPref(key: string, value: string): void {
+  try {
+    if (value) {
+      window.sessionStorage.setItem(`${SESSION_PREF_PREFIX}${key}`, value);
+    } else {
+      window.sessionStorage.removeItem(`${SESSION_PREF_PREFIX}${key}`);
+    }
+  } catch {
+    // Ignore storage access errors in restricted environments.
+  }
+}
+
+/** Resolve a preferred property ID against available properties, falling back to `fallbackId`. */
+export function resolvePropertyId(
+  properties: { id: string }[],
+  preferredId: string | null | undefined,
+  fallbackId = "",
+): string {
+  if (preferredId && properties.some((p) => p.id === preferredId)) {
+    return preferredId;
+  }
+  return fallbackId;
+}

@@ -1,9 +1,9 @@
 import { useEffect, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { ChevronDown, ChevronRight, ChevronUp } from "lucide-react";
+import { ChevronDown, ChevronRight, ChevronUp, FileDown } from "lucide-react";
 import { Link, useNavigate, useParams } from "react-router-dom";
-import { apiFetch, apiJson, ApiError } from "../../lib/api";
-import { ConfirmModal, ErrorBanner, fmtDate, LoadingState, StatusBadge } from "../../components/Ui";
+import { apiDownload, apiFetch, apiJson, ApiError } from "../../lib/api";
+import { ConfirmModal, ErrorBanner, fmtDate, LoadingState, StatusBadge, todayIsoDate } from "../../components/Ui";
 
 interface Property {
   id: string;
@@ -158,6 +158,8 @@ export function SupervisorTodayPage() {
   const [bulkSubSelected, setBulkSubSelected] = useState<Record<string, string[]>>({});
   const [bulkExpanded, setBulkExpanded] = useState<Record<string, boolean>>({});
   const [bulkReason, setBulkReason] = useState("");
+  const [pdfDate, setPdfDate] = useState("");
+  const [downloadingPdf, setDownloadingPdf] = useState(false);
 
   const { data: myPropsData } = useQuery({
     queryKey: ["my-properties"],
@@ -176,6 +178,10 @@ export function SupervisorTodayPage() {
   });
 
   const myProps = myPropsData?.items || [];
+
+  useEffect(() => {
+    setPdfDate("");
+  }, [propertyId]);
 
   useEffect(() => {
     if (myPropsData && propertyId && !myPropsData.items.some((p) => p.id === propertyId)) {
@@ -407,6 +413,40 @@ export function SupervisorTodayPage() {
     }
   };
 
+  const currentProp = myProps.find((p) => p.id === propertyId) || propData?.property;
+  const maxPdfDate = rosterData?.work_date || currentProp?.local_date || todayIsoDate(currentProp?.timezone);
+  const effectivePdfDate = pdfDate || maxPdfDate;
+  const minPdfDate = (() => {
+    if (!maxPdfDate) return "";
+    const dt = new Date(`${maxPdfDate}T00:00:00Z`);
+    if (Number.isNaN(dt.getTime())) return "";
+    dt.setUTCDate(dt.getUTCDate() - 60);
+    return dt.toISOString().slice(0, 10);
+  })();
+
+  const handleDownloadPdf = async () => {
+    if (!propertyId || !effectivePdfDate || downloadingPdf) return;
+    setError(null);
+    setDownloadingPdf(true);
+    try {
+      const { blob, filename } = await apiDownload(
+        `/properties/${propertyId}/daily-pdf?work_date=${encodeURIComponent(effectivePdfDate)}`,
+      );
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = filename || `report_${effectivePdfDate}.pdf`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(url);
+    } catch (err) {
+      setError(err instanceof ApiError ? err.message : "Could not download PDF report.");
+    } finally {
+      setDownloadingPdf(false);
+    }
+  };
+
   return (
     <div className="stack">
       <div className="row-between" style={{ gap: "0.5rem", flexWrap: "wrap" }}>
@@ -429,6 +469,30 @@ export function SupervisorTodayPage() {
             ))}
           </select>
         )}
+      </div>
+
+      <div className="card pdf-report-bar">
+        <span className="pdf-report-title">Daily PDF report</span>
+        <div className="pdf-report-controls">
+          <input
+            type="date"
+            className="input pdf-report-date"
+            aria-label="PDF report date"
+            min={minPdfDate}
+            max={maxPdfDate}
+            value={effectivePdfDate}
+            onChange={(e) => setPdfDate(e.target.value)}
+          />
+          <button
+            type="button"
+            className="btn btn-sm pdf-report-btn"
+            disabled={!effectivePdfDate || downloadingPdf}
+            onClick={() => void handleDownloadPdf()}
+          >
+            <FileDown size={15} />
+            <span>{downloadingPdf ? "Preparing..." : "Download PDF"}</span>
+          </button>
+        </div>
       </div>
 
       <ErrorBanner message={error} />

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import uuid
+from datetime import date, timedelta
 from typing import Any
 
 from fastapi import APIRouter, Depends, Query, Response, status
@@ -14,6 +15,7 @@ from app.api.deps import (
     require_admin_csrf,
     require_csrf,
 )
+from app.core.clock import local_date_for, now_utc
 from app.core.database import get_db
 from app.core.errors import AppError
 from app.models import (
@@ -32,10 +34,12 @@ from app.schemas import (
 from app.services.audit import record_audit
 from app.services.email import EmailDeliveryError, OutboundEmail, build_message_id, send_email
 from app.services.reports import (
+    PhotoExpiredError,
     enqueue_job,
     get_or_create_daily_report,
     get_or_create_shift_report,
     prepare_report_email_payload,
+    render_daily_pdf_on_demand,
 )
 from app.services.storage import get_storage
 
@@ -212,6 +216,64 @@ def download_report(
         media_type="application/pdf",
         headers={
             "Content-Disposition": f'attachment; filename="{rep.filename}"',
+            "Cache-Control": "private, no-store",
+        },
+    )
+
+
+@router.get("/properties/{property_id}/daily-pdf")
+def download_daily_pdf_on_demand(
+    property_id: uuid.UUID,
+    work_date: date | None = Query(default=None),
+    auth: AuthContext = Depends(get_current_auth),
+    db: Session = Depends(get_db),
+) -> Response:
+    prop = get_authorized_property(db, auth.user, property_id)
+    today_local = local_date_for(now_utc(), prop.timezone)
+    target_date = work_date or today_local
+    oldest_allowed = today_local - timedelta(days=60)
+
+    if target_date > today_local:
+        raise AppError(
+            "INVALID_SCOPE",
+            "Cannot download a report for a future date.",
+            status.HTTP_422_UNPROCESSABLE_ENTITY,
+        )
+    if target_date < oldest_allowed:
+        raise AppError(
+            "DATE_OUT_OF_RANGE",
+            "On-demand PDF downloads are available for the last 60 days only.",
+            status.HTTP_422_UNPROCESSABLE_ENTITY,
+        )
+
+    try:
+        pdf_bytes, filename = render_daily_pdf_on_demand(db, prop, target_date)
+    except PhotoExpiredError as exc:
+        raise AppError(
+            "PHOTO_EXPIRED",
+            str(exc),
+            status.HTTP_409_CONFLICT,
+        ) from exc
+
+    record_audit(
+        db,
+        actor=auth.user,
+        property_id=prop.id,
+        action="report.downloaded",
+        entity_kind="property",
+        entity_id=prop.id,
+        details={
+            "scope": "on_demand_daily",
+            "work_date": target_date.isoformat(),
+            "filename": filename,
+        },
+    )
+    db.commit()
+    return Response(
+        content=pdf_bytes,
+        media_type="application/pdf",
+        headers={
+            "Content-Disposition": f'attachment; filename="{filename}"',
             "Cache-Control": "private, no-store",
         },
     )
