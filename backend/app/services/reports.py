@@ -1,11 +1,20 @@
 from __future__ import annotations
 
 import base64
+import contextlib
+import threading
 import uuid
+from collections.abc import Iterator
 from datetime import date, datetime, timedelta
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 from zoneinfo import ZoneInfo
+
+try:
+    import fcntl
+except ImportError:  # Windows dev/test environment
+    fcntl = None  # type: ignore[assignment]
 
 from jinja2 import Environment, FileSystemLoader, select_autoescape
 from sqlalchemy import func, select
@@ -51,6 +60,45 @@ jinja_env = Environment(
 )
 
 RETRY_DELAYS_MINUTES = [1, 5, 15, 60]
+_PDF_RENDER_LOCK = threading.Lock()
+
+
+class ReportEvidenceError(RuntimeError):
+    """Base error for missing or unusable inspection evidence photos."""
+
+
+class PhotoExpiredError(ReportEvidenceError):
+    """Evidence photo was deleted after retention cleanup (Photo.state == 'EXPIRED')."""
+
+
+class IncompletePhotoUploadError(ReportEvidenceError):
+    """Evidence photo upload never completed (Photo.state == 'PENDING')."""
+
+
+class MissingEvidenceFileError(ReportEvidenceError):
+    """READY photo record has no matching object in private storage."""
+
+    def __init__(self, photo_id: str, visit_reference: str) -> None:
+        self.photo_id = photo_id
+        self.visit_reference = visit_reference
+        super().__init__(f"Missing evidence photo {photo_id} for visit {visit_reference}")
+
+
+@contextlib.contextmanager
+def _chromium_render_lock() -> Iterator[None]:
+    """Serialize Chromium PDF launches across threads and POSIX processes sharing storage."""
+    with _PDF_RENDER_LOCK:
+        if fcntl is None:
+            yield
+            return
+        lock_dir = Path(get_settings().local_storage_root)
+        lock_dir.mkdir(parents=True, exist_ok=True)
+        with open(lock_dir / ".chromium_render.lock", "a+") as lock_file:
+            fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
+            try:
+                yield
+            finally:
+                fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
 
 
 def _fmt_local(dt: datetime | None, tz_name: str) -> str:
@@ -214,6 +262,20 @@ def get_or_create_shift_report(
     return rep
 
 
+def _daily_included_inspection_filters(
+    property_id: uuid.UUID,
+    work_date: date,
+    cutoff_utc: datetime,
+) -> tuple[Any, ...]:
+    """Return SQLAlchemy filters matching submitted visits included in a daily PDF."""
+    return (
+        Inspection.property_id == property_id,
+        Inspection.work_date == work_date,
+        Inspection.state == "SUBMITTED",
+        Inspection.submitted_at <= cutoff_utc,
+    )
+
+
 def build_report_snapshot(db: Session, report: Report) -> dict[str, Any]:
     prop = db.get(Property, report.property_id)
     if prop is None:
@@ -237,12 +299,7 @@ def build_report_snapshot(db: Session, report: Report) -> dict[str, Any]:
             roster_rows = ensure_roster_for_date(db, prop, work_date)
         visits = db.scalars(
             select(Inspection)
-            .where(
-                Inspection.property_id == prop.id,
-                Inspection.work_date == work_date,
-                Inspection.state == "SUBMITTED",
-                Inspection.submitted_at <= cutoff_utc,
-            )
+            .where(*_daily_included_inspection_filters(prop.id, work_date, cutoff_utc))
             .order_by(Inspection.submitted_at.asc(), Inspection.id.asc())
         ).all()
         totals = compute_property_totals(db, prop.id, work_date, cutoff_utc=cutoff_utc)
@@ -550,7 +607,7 @@ def _render_html_to_pdf(html: str) -> bytes:
     """Render self-contained HTML to A4 PDF using Playwright Chromium with outbound blocked."""
     from playwright.sync_api import sync_playwright
 
-    with sync_playwright() as p:
+    with _chromium_render_lock(), sync_playwright() as p:
         browser = p.chromium.launch(
             headless=True,
             args=["--disable-dev-shm-usage"],
@@ -583,12 +640,11 @@ def _render_html_to_pdf(html: str) -> bytes:
             browser.close()
 
 
-def render_report_pdfs(snapshot: dict[str, Any]) -> tuple[bytes, bytes]:
-    """Load private evidence thumbnails, embed as data URIs, and render full + summary PDFs."""
+def _build_report_render_context(snapshot: dict[str, Any]) -> dict[str, Any]:
+    """Load private evidence thumbnails and embed them as data URIs for template rendering."""
     storage = get_storage()
     settings = get_settings()
 
-    # Clone visit list with embedded base64 thumbnails — fail loudly on missing evidence!
     render_ctx = dict(snapshot)
     visits_with_images: list[dict[str, Any]] = []
     for v in snapshot.get("visits", []):
@@ -598,9 +654,7 @@ def render_report_pdfs(snapshot: dict[str, Any]) -> tuple[bytes, bytes]:
             try:
                 raw = storage.get_bytes(p["thumb_key"])
             except FileNotFoundError as exc:
-                raise RuntimeError(
-                    f"Missing evidence photo {p['id']} for visit {v['reference']}"
-                ) from exc
+                raise MissingEvidenceFileError(str(p["id"]), str(v["reference"])) from exc
             pc = dict(p)
             pc["data_b64"] = base64.b64encode(raw).decode("ascii")
             photos_embedded.append(pc)
@@ -612,6 +666,12 @@ def render_report_pdfs(snapshot: dict[str, Any]) -> tuple[bytes, bytes]:
     render_ctx["app_report_url"] = (
         f"{settings.public_base_url.rstrip('/')}/admin/reports/{snapshot['report_id']}"
     )
+    return render_ctx
+
+
+def render_report_pdfs(snapshot: dict[str, Any]) -> tuple[bytes, bytes]:
+    """Render full + summary PDFs for a persisted Report record."""
+    render_ctx = _build_report_render_context(snapshot)
 
     full_html = jinja_env.get_template("report_pdf.html").render(**render_ctx)
     summary_html = jinja_env.get_template("report_summary_pdf.html").render(**render_ctx)
@@ -619,6 +679,48 @@ def render_report_pdfs(snapshot: dict[str, Any]) -> tuple[bytes, bytes]:
     full_pdf = _render_html_to_pdf(full_html)
     summary_pdf = _render_html_to_pdf(summary_html)
     return full_pdf, summary_pdf
+
+
+def render_daily_pdf_on_demand(
+    db: Session,
+    prop: Property,
+    work_date: date,
+) -> tuple[bytes, str]:
+    """Render a daily PDF in memory without creating Report rows or storing files on disk."""
+    _, cutoff_utc = local_day_bounds_utc(work_date, prop.timezone)
+    unavailable_states = set(
+        db.scalars(
+            select(Photo.state)
+            .join(Inspection, Inspection.id == Photo.inspection_id)
+            .where(
+                *_daily_included_inspection_filters(prop.id, work_date, cutoff_utc),
+                Photo.state.in_(["EXPIRED", "PENDING"]),
+            )
+        ).all()
+    )
+    if "EXPIRED" in unavailable_states:
+        raise PhotoExpiredError(
+            "Evidence photos for this date have expired after retention cleanup."
+        )
+    if "PENDING" in unavailable_states:
+        raise IncompletePhotoUploadError(
+            "One or more evidence photos for this date did not finish uploading."
+        )
+
+    transient_report = SimpleNamespace(
+        id="ON-DEMAND",
+        property_id=prop.id,
+        kind="DAILY",
+        work_date=work_date,
+        revision=1,
+        revision_reason=None,
+    )
+    snapshot = build_report_snapshot(db, transient_report)  # type: ignore[arg-type]
+    render_ctx = _build_report_render_context(snapshot)
+    full_html = jinja_env.get_template("report_pdf.html").render(**render_ctx)
+    pdf_bytes = _render_html_to_pdf(full_html)
+    filename = build_report_filename(prop, "DAILY", work_date.isoformat(), 1)
+    return pdf_bytes, filename
 
 
 def execute_build_report(db: Session, report_id: uuid.UUID) -> Report:

@@ -3,6 +3,29 @@ import { useQuery } from "@tanstack/react-query";
 import { apiFetch } from "../../lib/api";
 import { fmtLocalTime, LoadingState } from "../../components/Ui";
 
+interface AuditEventRow {
+  id: string;
+  actor_label: string;
+  action: string;
+  entity_kind: string;
+  entity_id: string;
+  details?: Record<string, unknown> | null;
+  occurred_at: string;
+}
+
+function formatAuditDetails(ev: AuditEventRow): string {
+  const d = ev.details || {};
+  if (ev.action === "report.downloaded") {
+    const file = typeof d.filename === "string" ? d.filename : "";
+    const workDate = typeof d.work_date === "string" ? d.work_date : "";
+    if (file) return file;
+    if (workDate) return workDate;
+  }
+  if (typeof d.reason === "string" && d.reason) return d.reason;
+  if (typeof d.email === "string" && d.email) return d.email;
+  return "—";
+}
+
 export function AuditLogSection() {
   const [filter, setFilter] = useState<"ALL" | "LOGIN">("LOGIN");
 
@@ -10,7 +33,7 @@ export function AuditLogSection() {
     queryKey: ["audit-events"],
     queryFn: () =>
       apiFetch<{
-        items: { id: string; actor_label: string; action: string; entity_kind: string; entity_id: string; occurred_at: string }[];
+        items: AuditEventRow[];
       }>("/audit-events?limit=80"),
   });
 
@@ -45,15 +68,23 @@ export function AuditLogSection() {
       {isLoading ? <LoadingState /> : (
         <div className="table-wrap">
           <table>
-            <thead><tr><th>Time</th><th>User</th><th>Action</th></tr></thead>
+            <thead>
+              <tr>
+                <th>Time</th>
+                <th>User</th>
+                <th>Action</th>
+                {filter === "ALL" && <th>Details</th>}
+              </tr>
+            </thead>
             <tbody>
               {rows.length === 0 ? (
-                <tr><td colSpan={3} className="muted">No audit events recorded yet.</td></tr>
+                <tr><td colSpan={filter === "ALL" ? 4 : 3} className="muted">No audit events recorded yet.</td></tr>
               ) : rows.map((ev) => (
                 <tr key={ev.id}>
                   <td className="small">{fmtLocalTime(ev.occurred_at)}</td>
                   <td className="small">{ev.actor_label}</td>
                   <td><code>{ev.action}</code></td>
+                  {filter === "ALL" && <td className="small muted">{formatAuditDetails(ev)}</td>}
                 </tr>
               ))}
             </tbody>

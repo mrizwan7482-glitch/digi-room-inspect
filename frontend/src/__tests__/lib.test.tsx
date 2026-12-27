@@ -3,7 +3,7 @@ import { act, render, screen, waitFor } from "@testing-library/react";
 import { MemoryRouter } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import App from "../App";
-import { ApiError, apiFetch, apiJson, getCsrfToken, setCsrfToken } from "../lib/api";
+import { ApiError, apiDownload, apiFetch, apiJson, getCsrfToken, setCsrfToken } from "../lib/api";
 import { AuthProvider, useAuth } from "../lib/auth";
 import {
   captureFrameToJpegBlob,
@@ -235,6 +235,71 @@ describe("api client", () => {
       status: 0,
       code: "REQUEST_ABORTED",
     });
+    expect(streamCancelled).toBe(true);
+  });
+
+  it("downloads PDF blobs with filename and maps HTTP/timeout errors in apiDownload", async () => {
+    const pdfStream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(new TextEncoder().encode("%PDF-1.4"));
+        controller.close();
+      },
+    });
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockResolvedValueOnce(
+        new Response(pdfStream, {
+          status: 200,
+          headers: {
+            "Content-Type": "application/pdf",
+            "Content-Disposition": 'attachment; filename="H2SUITES_2026-12-27_daily.pdf"',
+          },
+        }),
+      ),
+    );
+
+    const downloaded = await apiDownload("/properties/p1/daily-pdf?work_date=2026-12-27");
+    expect(downloaded.filename).toBe("H2SUITES_2026-12-27_daily.pdf");
+    expect(downloaded.blob.type).toBe("application/pdf");
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockResolvedValueOnce(
+        jsonResponse(
+          { code: "DATE_OUT_OF_RANGE", message: "On-demand PDF downloads are available for the last 60 days only." },
+          422,
+        ),
+      ),
+    );
+    await expect(apiDownload("/properties/p1/daily-pdf?work_date=2026-01-01")).rejects.toMatchObject({
+      status: 422,
+      code: "DATE_OUT_OF_RANGE",
+    });
+
+    vi.useFakeTimers();
+    let streamCancelled = false;
+    const stalledPdf = new ReadableStream<Uint8Array>({
+      start() {},
+      cancel() {
+        streamCancelled = true;
+      },
+    });
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockResolvedValueOnce(
+        new Response(stalledPdf, {
+          status: 200,
+          headers: { "Content-Type": "application/pdf" },
+        }),
+      ),
+    );
+    const pending = apiDownload("/properties/p1/daily-pdf", { timeoutMs: 200 });
+    const expectation = expect(pending).rejects.toMatchObject({
+      status: 0,
+      code: "REQUEST_TIMEOUT",
+    });
+    await vi.advanceTimersByTimeAsync(200);
+    await expectation;
     expect(streamCancelled).toBe(true);
   });
 });

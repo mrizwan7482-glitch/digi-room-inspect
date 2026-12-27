@@ -7,10 +7,10 @@ import pytest
 from sqlalchemy import text
 from sqlalchemy.exc import DBAPIError
 
-from app.core.clock import set_clock_override
+from app.core.clock import local_date_for, now_utc, set_clock_override
 from app.core.config import get_settings
 from app.core.security import digest_token
-from app.models import ReportRecipient, SessionRecord
+from app.models import AuditEvent, Report, ReportRecipient, SessionRecord
 from app.worker import run_worker_tick
 from tests.conftest import login_client, make_synthetic_jpeg, seed_user
 
@@ -999,6 +999,336 @@ def test_seven_day_session_lifecycle(db_session, make_client, monkeypatch):
         assert replay_resp.status_code == 401
     finally:
         get_settings.cache_clear()
+
+
+def test_supervisor_on_demand_pdf_60_day_window_and_audit(db_session, make_client):
+    _, sup1, sup2, ac, ac_csrf, prop, _, _ = _setup_basic_property(db_session, make_client)
+    other_prop = ac.post(
+        "/api/v1/properties",
+        headers={"X-CSRF-Token": ac_csrf},
+        json={"code": "OTHER", "name": "Other Inn", "kind": "HOTEL", "timezone": "Asia/Kolkata", "send_at_local": "00:05"},
+    ).json()["property"]
+
+    sup_c = make_client()
+    login_client(sup_c, "sup1@example.test", "SupPassword123!")
+
+    today_ist = local_date_for(now_utc(), "Asia/Kolkata")
+
+    # 1. Assigned supervisor downloads today's PDF on demand without creating Report rows
+    r_today = sup_c.get(f"/api/v1/properties/{prop['id']}/daily-pdf")
+    assert r_today.status_code == 200
+    assert r_today.headers["content-type"] == "application/pdf"
+    assert r_today.content.startswith(b"%PDF-")
+    assert "attachment;" in r_today.headers.get("content-disposition", "")
+    assert db_session.query(Report).count() == 0
+
+    # Download action is recorded in audit_events
+    ev = (
+        db_session.query(AuditEvent)
+        .filter_by(actor_id=sup1.id, action="report.downloaded")
+        .one()
+    )
+    assert ev.details_json["scope"] == "on_demand_daily"
+    assert ev.details_json["work_date"] == today_ist.isoformat()
+
+    # 2. Exactly 60 days ago is allowed; 61 days ago and future dates are rejected
+    d_60 = (today_ist - timedelta(days=60)).isoformat()
+    r_60 = sup_c.get(f"/api/v1/properties/{prop['id']}/daily-pdf?work_date={d_60}")
+    assert r_60.status_code == 200
+    assert r_60.content.startswith(b"%PDF-")
+    assert db_session.query(Report).count() == 0
+
+    d_61 = (today_ist - timedelta(days=61)).isoformat()
+    r_61 = sup_c.get(f"/api/v1/properties/{prop['id']}/daily-pdf?work_date={d_61}")
+    assert r_61.status_code == 422
+    assert r_61.json()["code"] == "DATE_OUT_OF_RANGE"
+
+    d_future = (today_ist + timedelta(days=1)).isoformat()
+    r_future = sup_c.get(f"/api/v1/properties/{prop['id']}/daily-pdf?work_date={d_future}")
+    assert r_future.status_code == 422
+    assert r_future.json()["code"] == "INVALID_SCOPE"
+
+    # 3. Unassigned property is denied with 404
+    assert sup_c.get(f"/api/v1/properties/{other_prop['id']}/daily-pdf").status_code == 404
+
+    # 4. Revoking the supervisor's assignment denies access immediately (404)
+    ver = ac.get(f"/api/v1/properties/{prop['id']}/assignments").json()["version"]
+    rev_res = ac.put(
+        f"/api/v1/properties/{prop['id']}/assignments",
+        headers={"X-CSRF-Token": ac_csrf},
+        json={"version": ver, "supervisor_ids": [str(sup2.id)]},
+    )
+    assert rev_res.status_code == 200
+    assert sup_c.get(f"/api/v1/properties/{prop['id']}/daily-pdf").status_code == 404
+
+    sup2_c = make_client()
+    login_client(sup2_c, "sup2@example.test", "SupPassword123!")
+    assert sup2_c.get(f"/api/v1/properties/{prop['id']}/daily-pdf").status_code == 200
+
+
+def test_supervisor_on_demand_pdf_photo_error_states(db_session, make_client):
+    from app.models import Inspection, Photo, Property
+    from app.services.reports import MissingEvidenceFileError, execute_build_report, get_or_create_daily_report
+    from app.services.storage import get_storage
+
+    _, _, _, ac, ac_csrf, prop, _, rt_map = _setup_basic_property(db_session, make_client)
+    room2 = ac.post(
+        f"/api/v1/properties/{prop['id']}/rooms",
+        headers={"X-CSRF-Token": ac_csrf},
+        json={"number": "002", "floor": "1", "room_type_id": rt_map["DELUXE"], "include_today": True},
+    ).json()["room"]
+
+    sup_c = make_client()
+    _, sup_csrf = login_client(sup_c, "sup1@example.test", "SupPassword123!")
+
+    roster = sup_c.get(f"/api/v1/properties/{prop['id']}/roster").json()["items"]
+    r_room1 = next(item for item in roster if item["room_number"] == "001")
+    r_room2 = next(item for item in roster if item["room_id"] == room2["id"])
+    shift = sup_c.post(f"/api/v1/properties/{prop['id']}/shifts", headers={"X-CSRF-Token": sup_csrf}).json()["shift"]
+
+    # Submit room 001 with complete READY evidence photos
+    insp = sup_c.post(
+        f"/api/v1/properties/{prop['id']}/inspections",
+        headers={"X-CSRF-Token": sup_csrf},
+        json={"roster_id": r_room1["id"], "shift_id": shift["id"]},
+    ).json()["inspection"]
+    answers = [{"item_key": it["item_key"], "result": "PASS", "note": None} for it in insp["checklist_snapshot"]["items"]]
+    ver = sup_c.patch(
+        f"/api/v1/inspections/{insp['id']}",
+        headers={"X-CSRF-Token": sup_csrf},
+        json={"version": insp["version"], "answers": answers},
+    ).json()["version"]
+    for idx, view in enumerate(["BEDROOM", "BATHROOM", "OVERVIEW"]):
+        jpg = make_synthetic_jpeg(view, (40 + idx * 30, 80, 140))
+        up = sup_c.post(
+            f"/api/v1/inspections/{insp['id']}/photos",
+            headers={"X-CSRF-Token": sup_csrf},
+            files={"file": (f"{view}.jpg", jpg, "image/jpeg")},
+            data={"capture_id": str(uuid.uuid4()), "view_code": view, "version": str(ver)},
+        )
+        assert up.status_code == 201
+        ver = up.json()["version"]
+    sub = sup_c.post(
+        f"/api/v1/inspections/{insp['id']}/submit",
+        headers={"X-CSRF-Token": sup_csrf, "Idempotency-Key": str(uuid.uuid4())},
+        json={"version": ver, "outcome": "APPROVED"},
+    )
+    assert sub.status_code == 200
+
+    # Baseline download works when READY photos exist in storage
+    ok_res = sup_c.get(f"/api/v1/properties/{prop['id']}/daily-pdf")
+    assert ok_res.status_code == 200
+
+    # 1. Missing storage object on a READY photo raises EVIDENCE_FILE_MISSING (not PHOTO_EXPIRED)
+    storage = get_storage()
+    photos = db_session.query(Photo).filter_by(inspection_id=uuid.UUID(insp["id"])).all()
+    missing_photo = photos[0]
+    backup_thumb = storage.get_bytes(missing_photo.thumb_key)
+    storage.delete(missing_photo.thumb_key)
+
+    err_missing = sup_c.get(f"/api/v1/properties/{prop['id']}/daily-pdf")
+    assert err_missing.status_code == 500
+    assert err_missing.json()["code"] == "EVIDENCE_FILE_MISSING"
+
+    # Persisted report workflow still marks the report FAILED and re-raises MissingEvidenceFileError
+    prop_obj = db_session.get(Property, uuid.UUID(prop["id"]))
+    assert prop_obj is not None
+    rep = get_or_create_daily_report(db_session, prop_obj, local_date_for(now_utc(), "Asia/Kolkata"))
+    db_session.commit()
+    with pytest.raises(MissingEvidenceFileError):
+        execute_build_report(db_session, rep.id)
+    db_session.refresh(rep)
+    assert rep.state == "FAILED"
+    assert "Missing evidence photo" in (rep.last_error or "")
+
+    # Restore deleted thumbnail object before testing next states
+    storage.put_bytes(missing_photo.thumb_key, backup_thumb, "image/jpeg")
+
+    # 2. Incomplete photo upload (PENDING row on a submitted inspection) raises PHOTO_UPLOAD_INCOMPLETE
+    draft2 = sup_c.post(
+        f"/api/v1/properties/{prop['id']}/inspections",
+        headers={"X-CSRF-Token": sup_csrf},
+        json={"roster_id": r_room2["id"], "shift_id": shift["id"]},
+    ).json()["inspection"]
+    insp2 = db_session.get(Inspection, uuid.UUID(draft2["id"]))
+    assert insp2 is not None
+    pending_photo = Photo(
+        inspection_id=insp2.id,
+        capture_id=uuid.uuid4(),
+        view_code="OVERVIEW",
+        storage_key=f"pending/{uuid.uuid4()}.jpg",
+        thumb_key=f"pending/{uuid.uuid4()}_thumb.jpg",
+        digest=uuid.uuid4().hex,
+        width=640,
+        height=480,
+        byte_count=1024,
+        thumb_byte_count=256,
+        state="PENDING",
+        received_at=now_utc(),
+    )
+    db_session.add(pending_photo)
+    db_session.flush()
+    insp2.state = "SUBMITTED"
+    insp2.outcome = "APPROVED"
+    insp2.submitted_at = now_utc()
+    db_session.commit()
+
+    err_incomplete = sup_c.get(f"/api/v1/properties/{prop['id']}/daily-pdf")
+    assert err_incomplete.status_code == 409
+    assert err_incomplete.json()["code"] == "PHOTO_UPLOAD_INCOMPLETE"
+
+    # 3. Expired evidence photo (state == 'EXPIRED') raises PHOTO_EXPIRED
+    missing_photo.state = "EXPIRED"
+    db_session.commit()
+    err_expired = sup_c.get(f"/api/v1/properties/{prop['id']}/daily-pdf")
+    assert err_expired.status_code == 409
+    assert err_expired.json()["code"] == "PHOTO_EXPIRED"
+
+
+def test_on_demand_pdf_identifier_and_cutoff_boundary(db_session, make_client):
+    import io
+    import re
+
+    from pypdf import PdfReader
+
+    from app.core.clock import local_day_bounds_utc
+    from app.models import Inspection, Photo, Property
+    from app.services.reports import execute_build_report, get_or_create_daily_report
+    from app.services.storage import get_storage
+
+    _, _, _, ac, ac_csrf, prop, _, rt_map = _setup_basic_property(db_session, make_client)
+    room2 = ac.post(
+        f"/api/v1/properties/{prop['id']}/rooms",
+        headers={"X-CSRF-Token": ac_csrf},
+        json={"number": "002", "floor": "1", "room_type_id": rt_map["DELUXE"], "include_today": True},
+    ).json()["room"]
+    room3 = ac.post(
+        f"/api/v1/properties/{prop['id']}/rooms",
+        headers={"X-CSRF-Token": ac_csrf},
+        json={"number": "003", "floor": "1", "room_type_id": rt_map["DELUXE"], "include_today": True},
+    ).json()["room"]
+
+    sup_c = make_client()
+    _, sup_csrf = login_client(sup_c, "sup1@example.test", "SupPassword123!")
+    roster = sup_c.get(f"/api/v1/properties/{prop['id']}/roster").json()["items"]
+    r1 = next(item for item in roster if item["room_number"] == "001")
+    r2 = next(item for item in roster if item["room_id"] == room2["id"])
+    r3 = next(item for item in roster if item["room_id"] == room3["id"])
+    shift = sup_c.post(f"/api/v1/properties/{prop['id']}/shifts", headers={"X-CSRF-Token": sup_csrf}).json()["shift"]
+
+    today_ist = local_date_for(now_utc(), "Asia/Kolkata")
+    _, cutoff_utc = local_day_bounds_utc(today_ist, "Asia/Kolkata")
+
+    # Room 001: normal submitted inspection before cutoff
+    insp1 = sup_c.post(
+        f"/api/v1/properties/{prop['id']}/inspections",
+        headers={"X-CSRF-Token": sup_csrf},
+        json={"roster_id": r1["id"], "shift_id": shift["id"]},
+    ).json()["inspection"]
+    answers1 = [{"item_key": it["item_key"], "result": "PASS", "note": None} for it in insp1["checklist_snapshot"]["items"]]
+    ver1 = sup_c.patch(
+        f"/api/v1/inspections/{insp1['id']}",
+        headers={"X-CSRF-Token": sup_csrf},
+        json={"version": insp1["version"], "answers": answers1},
+    ).json()["version"]
+    for idx, view in enumerate(["BEDROOM", "BATHROOM", "OVERVIEW"]):
+        up = sup_c.post(
+            f"/api/v1/inspections/{insp1['id']}/photos",
+            headers={"X-CSRF-Token": sup_csrf},
+            files={"file": (f"{view}.jpg", make_synthetic_jpeg(view, (40 + idx * 25, 90, 130)), "image/jpeg")},
+            data={"capture_id": str(uuid.uuid4()), "view_code": view, "version": str(ver1)},
+        )
+        assert up.status_code == 201
+        ver1 = up.json()["version"]
+    assert sup_c.post(
+        f"/api/v1/inspections/{insp1['id']}/submit",
+        headers={"X-CSRF-Token": sup_csrf, "Idempotency-Key": str(uuid.uuid4())},
+        json={"version": ver1, "outcome": "APPROVED"},
+    ).status_code == 200
+
+    # Room 002: submitted exactly AT cutoff_utc with READY evidence
+    draft2 = sup_c.post(
+        f"/api/v1/properties/{prop['id']}/inspections",
+        headers={"X-CSRF-Token": sup_csrf},
+        json={"roster_id": r2["id"], "shift_id": shift["id"]},
+    ).json()["inspection"]
+    up2 = sup_c.post(
+        f"/api/v1/inspections/{draft2['id']}/photos",
+        headers={"X-CSRF-Token": sup_csrf},
+        files={"file": ("OVERVIEW.jpg", make_synthetic_jpeg("AT_CUTOFF", (60, 100, 150)), "image/jpeg")},
+        data={"capture_id": str(uuid.uuid4()), "view_code": "OVERVIEW", "version": str(draft2["version"])},
+    )
+    assert up2.status_code == 201
+    at_cutoff_photo_id = uuid.UUID(up2.json()["photo"]["id"])
+    insp2 = db_session.get(Inspection, uuid.UUID(draft2["id"]))
+    assert insp2 is not None
+    insp2.state = "SUBMITTED"
+    insp2.outcome = "APPROVED"
+    insp2.submitted_at = cutoff_utc
+    db_session.commit()
+
+    # Room 003: submitted strictly AFTER cutoff_utc with both PENDING and EXPIRED photos
+    draft3 = sup_c.post(
+        f"/api/v1/properties/{prop['id']}/inspections",
+        headers={"X-CSRF-Token": sup_csrf},
+        json={"roster_id": r3["id"], "shift_id": shift["id"]},
+    ).json()["inspection"]
+    insp3 = db_session.get(Inspection, uuid.UUID(draft3["id"]))
+    assert insp3 is not None
+    for st in ("PENDING", "EXPIRED"):
+        db_session.add(
+            Photo(
+                inspection_id=insp3.id,
+                capture_id=uuid.uuid4(),
+                view_code="OVERVIEW",
+                storage_key=f"after-cutoff/{uuid.uuid4()}.jpg",
+                thumb_key=f"after-cutoff/{uuid.uuid4()}_thumb.jpg",
+                digest=uuid.uuid4().hex,
+                width=640,
+                height=480,
+                byte_count=1024,
+                thumb_byte_count=256,
+                state=st,
+                received_at=cutoff_utc + timedelta(seconds=1),
+            )
+        )
+    db_session.flush()
+    insp3.state = "SUBMITTED"
+    insp3.outcome = "APPROVED"
+    insp3.submitted_at = cutoff_utc + timedelta(seconds=1)
+    db_session.commit()
+
+    # 1. Late inspection after cutoff must NOT block on-demand PDF; PDF uses ON-DEMAND instead of random UUID
+    res = sup_c.get(f"/api/v1/properties/{prop['id']}/daily-pdf")
+    assert res.status_code == 200
+    on_demand_text = "\n".join(page.extract_text() or "" for page in PdfReader(io.BytesIO(res.content)).pages)
+    assert "ON-DEMAND" in on_demand_text
+    assert "Test Inn" in on_demand_text
+    assert not re.search(
+        r"Report ID\s+[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}",
+        on_demand_text,
+        re.IGNORECASE,
+    )
+
+    # 2. Persisted report PDF still shows its real Report UUID
+    prop_obj = db_session.get(Property, uuid.UUID(prop["id"]))
+    assert prop_obj is not None
+    persisted_rep = get_or_create_daily_report(db_session, prop_obj, today_ist)
+    db_session.commit()
+    built_rep = execute_build_report(db_session, persisted_rep.id)
+    assert built_rep.state == "READY" and built_rep.storage_key
+    persisted_bytes = get_storage().get_bytes(built_rep.storage_key)
+    persisted_text = "\n".join(page.extract_text() or "" for page in PdfReader(io.BytesIO(persisted_bytes)).pages)
+    assert str(built_rep.id) in persisted_text
+
+    # 3. Evidence belonging to an inspection AT cutoff_utc IS included in validation
+    at_cutoff_photo = db_session.get(Photo, at_cutoff_photo_id)
+    assert at_cutoff_photo is not None
+    at_cutoff_photo.state = "EXPIRED"
+    db_session.commit()
+    err_at_cutoff = sup_c.get(f"/api/v1/properties/{prop['id']}/daily-pdf")
+    assert err_at_cutoff.status_code == 409
+    assert err_at_cutoff.json()["code"] == "PHOTO_EXPIRED"
 
 
 

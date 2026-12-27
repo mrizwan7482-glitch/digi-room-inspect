@@ -105,6 +105,36 @@ button, input, select, textarea { font: inherit; color: inherit; }
 .page-header h1 { margin: 0; font-size: 1.35rem; }
 .page-header p { margin: 0.15rem 0 0; color: var(--text-muted); font-size: 0.9rem; }
 
+.pdf-report-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem 0.75rem;
+  flex-wrap: wrap;
+  padding: 0.55rem 0.75rem;
+}
+.pdf-report-title { font-size: 0.85rem; font-weight: 600; color: var(--text-muted); }
+.pdf-report-controls { display: flex; align-items: center; gap: 0.45rem; }
+.pdf-report-date { width: auto; min-height: 34px; padding: 0.2rem 0.5rem; font-size: 0.85rem; }
+.pdf-report-btn { white-space: nowrap; }
+@media (max-width: 600px) {
+  .pdf-report-bar {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 0.4rem;
+    padding: 0.65rem 0.75rem;
+  }
+  .pdf-report-title { font-size: 0.78rem; text-transform: uppercase; letter-spacing: 0.03em; }
+  .pdf-report-controls {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+    gap: 0.5rem;
+    width: 100%;
+  }
+  .pdf-report-date,
+  .pdf-report-btn { width: 100%; min-height: 38px; }
+}
+
 /* KPI Grid */
 .kpi-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(130px, 1fr)); gap: 0.65rem; margin-bottom: 1rem; }
 .kpi-tile {

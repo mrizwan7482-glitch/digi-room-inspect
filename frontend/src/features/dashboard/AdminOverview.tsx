@@ -2,7 +2,16 @@ import { useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { Link, useNavigate } from "react-router-dom";
 import { apiFetch } from "../../lib/api";
-import { ErrorBanner, fmtDate, fmtPct, LoadingState, StatusBadge } from "../../components/Ui";
+import {
+  ErrorBanner,
+  fmtDate,
+  fmtPct,
+  LoadingState,
+  readSessionPref,
+  resolvePropertyId,
+  StatusBadge,
+  writeSessionPref,
+} from "../../components/Ui";
 
 interface PropertyRow {
   property_id: string;
@@ -31,7 +40,7 @@ interface PortfolioData {
 
 export function AdminOverview() {
   const [selectedDate, setSelectedDate] = useState("");
-  const [selectedProperty, setSelectedProperty] = useState("");
+  const [selectedProperty, setSelectedProperty] = useState(() => readSessionPref("overview_property_id"));
   const navigate = useNavigate();
 
   const { data, isLoading, error } = useQuery({
@@ -46,13 +55,18 @@ export function AdminOverview() {
   if (error) return <ErrorBanner message={(error as Error).message} />;
   if (!data) return null;
 
-  const activeProp = selectedProperty
-    ? data.properties.find((p) => p.property_id === selectedProperty)
+  const activePropId = resolvePropertyId(
+    data.properties.map((p) => ({ id: p.property_id })),
+    selectedProperty,
+    "",
+  );
+  const activeProp = activePropId
+    ? data.properties.find((p) => p.property_id === activePropId) || null
     : null;
   const display = activeProp || data.totals;
   const goRoster = (statusFilter?: string) => {
     const qs = new URLSearchParams();
-    if (selectedProperty) qs.set("property_id", selectedProperty);
+    if (activePropId) qs.set("property_id", activePropId);
     if (selectedDate) qs.set("date", selectedDate);
     if (statusFilter) qs.set("status", statusFilter);
     navigate(`/admin/roster?${qs.toString()}`);
@@ -69,8 +83,12 @@ export function AdminOverview() {
           <select
             className="select"
             aria-label="Filter property"
-            value={selectedProperty}
-            onChange={(e) => setSelectedProperty(e.target.value)}
+            value={activePropId}
+            onChange={(e) => {
+              const nextId = e.target.value;
+              setSelectedProperty(nextId);
+              writeSessionPref("overview_property_id", nextId);
+            }}
             style={{ width: "auto" }}
           >
             <option value="">All properties</option>
