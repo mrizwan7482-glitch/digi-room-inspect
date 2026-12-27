@@ -262,6 +262,20 @@ def get_or_create_shift_report(
     return rep
 
 
+def _daily_included_inspection_filters(
+    property_id: uuid.UUID,
+    work_date: date,
+    cutoff_utc: datetime,
+) -> tuple[Any, ...]:
+    """Return SQLAlchemy filters matching submitted visits included in a daily PDF."""
+    return (
+        Inspection.property_id == property_id,
+        Inspection.work_date == work_date,
+        Inspection.state == "SUBMITTED",
+        Inspection.submitted_at <= cutoff_utc,
+    )
+
+
 def build_report_snapshot(db: Session, report: Report) -> dict[str, Any]:
     prop = db.get(Property, report.property_id)
     if prop is None:
@@ -285,12 +299,7 @@ def build_report_snapshot(db: Session, report: Report) -> dict[str, Any]:
             roster_rows = ensure_roster_for_date(db, prop, work_date)
         visits = db.scalars(
             select(Inspection)
-            .where(
-                Inspection.property_id == prop.id,
-                Inspection.work_date == work_date,
-                Inspection.state == "SUBMITTED",
-                Inspection.submitted_at <= cutoff_utc,
-            )
+            .where(*_daily_included_inspection_filters(prop.id, work_date, cutoff_utc))
             .order_by(Inspection.submitted_at.asc(), Inspection.id.asc())
         ).all()
         totals = compute_property_totals(db, prop.id, work_date, cutoff_utc=cutoff_utc)
@@ -678,14 +687,13 @@ def render_daily_pdf_on_demand(
     work_date: date,
 ) -> tuple[bytes, str]:
     """Render a daily PDF in memory without creating Report rows or storing files on disk."""
+    _, cutoff_utc = local_day_bounds_utc(work_date, prop.timezone)
     unavailable_states = set(
         db.scalars(
             select(Photo.state)
             .join(Inspection, Inspection.id == Photo.inspection_id)
             .where(
-                Inspection.property_id == prop.id,
-                Inspection.work_date == work_date,
-                Inspection.state == "SUBMITTED",
+                *_daily_included_inspection_filters(prop.id, work_date, cutoff_utc),
                 Photo.state.in_(["EXPIRED", "PENDING"]),
             )
         ).all()
@@ -700,7 +708,7 @@ def render_daily_pdf_on_demand(
         )
 
     transient_report = SimpleNamespace(
-        id=uuid.uuid4(),
+        id="ON-DEMAND",
         property_id=prop.id,
         kind="DAILY",
         work_date=work_date,
