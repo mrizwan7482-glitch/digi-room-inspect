@@ -145,17 +145,23 @@ export function todayIsoDate(timeZone?: string): string {
   const now = new Date();
   if (timeZone) {
     try {
-      return new Intl.DateTimeFormat("en-CA", {
+      const parts = new Intl.DateTimeFormat("en-US", {
         timeZone,
         year: "numeric",
         month: "2-digit",
         day: "2-digit",
-      }).format(now);
+      }).formatToParts(now);
+      const year = parts.find((p) => p.type === "year")?.value;
+      const month = parts.find((p) => p.type === "month")?.value;
+      const day = parts.find((p) => p.type === "day")?.value;
+      if (year && month && day) {
+        return `${year.padStart(4, "0")}-${month.padStart(2, "0")}-${day.padStart(2, "0")}`;
+      }
     } catch {
       // Fall back to local calendar date below.
     }
   }
-  const yyyy = now.getFullYear();
+  const yyyy = String(now.getFullYear()).padStart(4, "0");
   const mm = String(now.getMonth() + 1).padStart(2, "0");
   const dd = String(now.getDate()).padStart(2, "0");
   return `${yyyy}-${mm}-${dd}`;

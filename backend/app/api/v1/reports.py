@@ -34,6 +34,8 @@ from app.schemas import (
 from app.services.audit import record_audit
 from app.services.email import EmailDeliveryError, OutboundEmail, build_message_id, send_email
 from app.services.reports import (
+    IncompletePhotoUploadError,
+    MissingEvidenceFileError,
     PhotoExpiredError,
     enqueue_job,
     get_or_create_daily_report,
@@ -253,6 +255,18 @@ def download_daily_pdf_on_demand(
             "PHOTO_EXPIRED",
             str(exc),
             status.HTTP_409_CONFLICT,
+        ) from exc
+    except IncompletePhotoUploadError as exc:
+        raise AppError(
+            "PHOTO_UPLOAD_INCOMPLETE",
+            str(exc),
+            status.HTTP_409_CONFLICT,
+        ) from exc
+    except MissingEvidenceFileError as exc:
+        raise AppError(
+            "EVIDENCE_FILE_MISSING",
+            "One or more evidence photo files are missing from storage.",
+            status.HTTP_500_INTERNAL_SERVER_ERROR,
         ) from exc
 
     record_audit(

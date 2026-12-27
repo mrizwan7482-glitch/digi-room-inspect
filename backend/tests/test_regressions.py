@@ -1050,7 +1050,139 @@ def test_supervisor_on_demand_pdf_60_day_window_and_audit(db_session, make_clien
 
     # 3. Unassigned property is denied with 404
     assert sup_c.get(f"/api/v1/properties/{other_prop['id']}/daily-pdf").status_code == 404
-    assert sup2.id != sup1.id
+
+    # 4. Revoking the supervisor's assignment denies access immediately (404)
+    ver = ac.get(f"/api/v1/properties/{prop['id']}/assignments").json()["version"]
+    rev_res = ac.put(
+        f"/api/v1/properties/{prop['id']}/assignments",
+        headers={"X-CSRF-Token": ac_csrf},
+        json={"version": ver, "supervisor_ids": [str(sup2.id)]},
+    )
+    assert rev_res.status_code == 200
+    assert sup_c.get(f"/api/v1/properties/{prop['id']}/daily-pdf").status_code == 404
+
+    sup2_c = make_client()
+    login_client(sup2_c, "sup2@example.test", "SupPassword123!")
+    assert sup2_c.get(f"/api/v1/properties/{prop['id']}/daily-pdf").status_code == 200
+
+
+def test_supervisor_on_demand_pdf_photo_error_states(db_session, make_client):
+    from app.models import Inspection, Photo, Property
+    from app.services.reports import MissingEvidenceFileError, execute_build_report, get_or_create_daily_report
+    from app.services.storage import get_storage
+
+    _, _, _, ac, ac_csrf, prop, _, rt_map = _setup_basic_property(db_session, make_client)
+    room2 = ac.post(
+        f"/api/v1/properties/{prop['id']}/rooms",
+        headers={"X-CSRF-Token": ac_csrf},
+        json={"number": "002", "floor": "1", "room_type_id": rt_map["DELUXE"], "include_today": True},
+    ).json()["room"]
+
+    sup_c = make_client()
+    _, sup_csrf = login_client(sup_c, "sup1@example.test", "SupPassword123!")
+
+    roster = sup_c.get(f"/api/v1/properties/{prop['id']}/roster").json()["items"]
+    r_room1 = next(item for item in roster if item["room_number"] == "001")
+    r_room2 = next(item for item in roster if item["room_id"] == room2["id"])
+    shift = sup_c.post(f"/api/v1/properties/{prop['id']}/shifts", headers={"X-CSRF-Token": sup_csrf}).json()["shift"]
+
+    # Submit room 001 with complete READY evidence photos
+    insp = sup_c.post(
+        f"/api/v1/properties/{prop['id']}/inspections",
+        headers={"X-CSRF-Token": sup_csrf},
+        json={"roster_id": r_room1["id"], "shift_id": shift["id"]},
+    ).json()["inspection"]
+    answers = [{"item_key": it["item_key"], "result": "PASS", "note": None} for it in insp["checklist_snapshot"]["items"]]
+    ver = sup_c.patch(
+        f"/api/v1/inspections/{insp['id']}",
+        headers={"X-CSRF-Token": sup_csrf},
+        json={"version": insp["version"], "answers": answers},
+    ).json()["version"]
+    for idx, view in enumerate(["BEDROOM", "BATHROOM", "OVERVIEW"]):
+        jpg = make_synthetic_jpeg(view, (40 + idx * 30, 80, 140))
+        up = sup_c.post(
+            f"/api/v1/inspections/{insp['id']}/photos",
+            headers={"X-CSRF-Token": sup_csrf},
+            files={"file": (f"{view}.jpg", jpg, "image/jpeg")},
+            data={"capture_id": str(uuid.uuid4()), "view_code": view, "version": str(ver)},
+        )
+        assert up.status_code == 201
+        ver = up.json()["version"]
+    sub = sup_c.post(
+        f"/api/v1/inspections/{insp['id']}/submit",
+        headers={"X-CSRF-Token": sup_csrf, "Idempotency-Key": str(uuid.uuid4())},
+        json={"version": ver, "outcome": "APPROVED"},
+    )
+    assert sub.status_code == 200
+
+    # Baseline download works when READY photos exist in storage
+    ok_res = sup_c.get(f"/api/v1/properties/{prop['id']}/daily-pdf")
+    assert ok_res.status_code == 200
+
+    # 1. Missing storage object on a READY photo raises EVIDENCE_FILE_MISSING (not PHOTO_EXPIRED)
+    storage = get_storage()
+    photos = db_session.query(Photo).filter_by(inspection_id=uuid.UUID(insp["id"])).all()
+    missing_photo = photos[0]
+    backup_thumb = storage.get_bytes(missing_photo.thumb_key)
+    storage.delete(missing_photo.thumb_key)
+
+    err_missing = sup_c.get(f"/api/v1/properties/{prop['id']}/daily-pdf")
+    assert err_missing.status_code == 500
+    assert err_missing.json()["code"] == "EVIDENCE_FILE_MISSING"
+
+    # Persisted report workflow still marks the report FAILED and re-raises MissingEvidenceFileError
+    prop_obj = db_session.get(Property, uuid.UUID(prop["id"]))
+    assert prop_obj is not None
+    rep = get_or_create_daily_report(db_session, prop_obj, local_date_for(now_utc(), "Asia/Kolkata"))
+    db_session.commit()
+    with pytest.raises(MissingEvidenceFileError):
+        execute_build_report(db_session, rep.id)
+    db_session.refresh(rep)
+    assert rep.state == "FAILED"
+    assert "Missing evidence photo" in (rep.last_error or "")
+
+    # Restore deleted thumbnail object before testing next states
+    storage.put_bytes(missing_photo.thumb_key, backup_thumb, "image/jpeg")
+
+    # 2. Incomplete photo upload (PENDING row on a submitted inspection) raises PHOTO_UPLOAD_INCOMPLETE
+    draft2 = sup_c.post(
+        f"/api/v1/properties/{prop['id']}/inspections",
+        headers={"X-CSRF-Token": sup_csrf},
+        json={"roster_id": r_room2["id"], "shift_id": shift["id"]},
+    ).json()["inspection"]
+    insp2 = db_session.get(Inspection, uuid.UUID(draft2["id"]))
+    assert insp2 is not None
+    pending_photo = Photo(
+        inspection_id=insp2.id,
+        capture_id=uuid.uuid4(),
+        view_code="OVERVIEW",
+        storage_key=f"pending/{uuid.uuid4()}.jpg",
+        thumb_key=f"pending/{uuid.uuid4()}_thumb.jpg",
+        digest=uuid.uuid4().hex,
+        width=640,
+        height=480,
+        byte_count=1024,
+        thumb_byte_count=256,
+        state="PENDING",
+        received_at=now_utc(),
+    )
+    db_session.add(pending_photo)
+    db_session.flush()
+    insp2.state = "SUBMITTED"
+    insp2.outcome = "APPROVED"
+    insp2.submitted_at = now_utc()
+    db_session.commit()
+
+    err_incomplete = sup_c.get(f"/api/v1/properties/{prop['id']}/daily-pdf")
+    assert err_incomplete.status_code == 409
+    assert err_incomplete.json()["code"] == "PHOTO_UPLOAD_INCOMPLETE"
+
+    # 3. Expired evidence photo (state == 'EXPIRED') raises PHOTO_EXPIRED
+    missing_photo.state = "EXPIRED"
+    db_session.commit()
+    err_expired = sup_c.get(f"/api/v1/properties/{prop['id']}/daily-pdf")
+    assert err_expired.status_code == 409
+    assert err_expired.json()["code"] == "PHOTO_EXPIRED"
 
 
 

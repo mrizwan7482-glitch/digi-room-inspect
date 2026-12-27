@@ -437,9 +437,18 @@ export function SupervisorTodayPage() {
       a.href = url;
       a.download = filename || `report_${effectivePdfDate}.pdf`;
       document.body.appendChild(a);
-      a.click();
-      a.remove();
-      URL.revokeObjectURL(url);
+      try {
+        a.click();
+      } finally {
+        a.remove();
+        window.setTimeout(() => {
+          try {
+            URL.revokeObjectURL(url);
+          } catch {
+            // Ignore cleanup errors if object URL already invalidated.
+          }
+        }, 60_000);
+      }
     } catch (err) {
       setError(err instanceof ApiError ? err.message : "Could not download PDF report.");
     } finally {

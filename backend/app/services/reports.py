@@ -1,13 +1,20 @@
 from __future__ import annotations
 
 import base64
+import contextlib
 import threading
 import uuid
+from collections.abc import Iterator
 from datetime import date, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 from zoneinfo import ZoneInfo
+
+try:
+    import fcntl
+except ImportError:  # Windows dev/test environment
+    fcntl = None  # type: ignore[assignment]
 
 from jinja2 import Environment, FileSystemLoader, select_autoescape
 from sqlalchemy import func, select
@@ -56,8 +63,42 @@ RETRY_DELAYS_MINUTES = [1, 5, 15, 60]
 _PDF_RENDER_LOCK = threading.Lock()
 
 
-class PhotoExpiredError(RuntimeError):
-    pass
+class ReportEvidenceError(RuntimeError):
+    """Base error for missing or unusable inspection evidence photos."""
+
+
+class PhotoExpiredError(ReportEvidenceError):
+    """Evidence photo was deleted after retention cleanup (Photo.state == 'EXPIRED')."""
+
+
+class IncompletePhotoUploadError(ReportEvidenceError):
+    """Evidence photo upload never completed (Photo.state == 'PENDING')."""
+
+
+class MissingEvidenceFileError(ReportEvidenceError):
+    """READY photo record has no matching object in private storage."""
+
+    def __init__(self, photo_id: str, visit_reference: str) -> None:
+        self.photo_id = photo_id
+        self.visit_reference = visit_reference
+        super().__init__(f"Missing evidence photo {photo_id} for visit {visit_reference}")
+
+
+@contextlib.contextmanager
+def _chromium_render_lock() -> Iterator[None]:
+    """Serialize Chromium PDF launches across threads and POSIX processes sharing storage."""
+    with _PDF_RENDER_LOCK:
+        if fcntl is None:
+            yield
+            return
+        lock_dir = Path(get_settings().local_storage_root)
+        lock_dir.mkdir(parents=True, exist_ok=True)
+        with open(lock_dir / ".chromium_render.lock", "a+") as lock_file:
+            fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
+            try:
+                yield
+            finally:
+                fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
 
 
 def _fmt_local(dt: datetime | None, tz_name: str) -> str:
@@ -557,7 +598,7 @@ def _render_html_to_pdf(html: str) -> bytes:
     """Render self-contained HTML to A4 PDF using Playwright Chromium with outbound blocked."""
     from playwright.sync_api import sync_playwright
 
-    with _PDF_RENDER_LOCK, sync_playwright() as p:
+    with _chromium_render_lock(), sync_playwright() as p:
         browser = p.chromium.launch(
             headless=True,
             args=["--disable-dev-shm-usage"],
@@ -604,9 +645,7 @@ def _build_report_render_context(snapshot: dict[str, Any]) -> dict[str, Any]:
             try:
                 raw = storage.get_bytes(p["thumb_key"])
             except FileNotFoundError as exc:
-                raise RuntimeError(
-                    f"Missing evidence photo {p['id']} for visit {v['reference']}"
-                ) from exc
+                raise MissingEvidenceFileError(str(p["id"]), str(v["reference"])) from exc
             pc = dict(p)
             pc["data_b64"] = base64.b64encode(raw).decode("ascii")
             photos_embedded.append(pc)
@@ -639,20 +678,25 @@ def render_daily_pdf_on_demand(
     work_date: date,
 ) -> tuple[bytes, str]:
     """Render a daily PDF in memory without creating Report rows or storing files on disk."""
-    has_expired = db.scalar(
-        select(Photo.id)
-        .join(Inspection, Inspection.id == Photo.inspection_id)
-        .where(
-            Inspection.property_id == prop.id,
-            Inspection.work_date == work_date,
-            Inspection.state == "SUBMITTED",
-            Photo.state == "EXPIRED",
-        )
-        .limit(1)
+    unavailable_states = set(
+        db.scalars(
+            select(Photo.state)
+            .join(Inspection, Inspection.id == Photo.inspection_id)
+            .where(
+                Inspection.property_id == prop.id,
+                Inspection.work_date == work_date,
+                Inspection.state == "SUBMITTED",
+                Photo.state.in_(["EXPIRED", "PENDING"]),
+            )
+        ).all()
     )
-    if has_expired is not None:
+    if "EXPIRED" in unavailable_states:
         raise PhotoExpiredError(
             "Evidence photos for this date have expired after retention cleanup."
+        )
+    if "PENDING" in unavailable_states:
+        raise IncompletePhotoUploadError(
+            "One or more evidence photos for this date did not finish uploading."
         )
 
     transient_report = SimpleNamespace(
@@ -664,14 +708,7 @@ def render_daily_pdf_on_demand(
         revision_reason=None,
     )
     snapshot = build_report_snapshot(db, transient_report)  # type: ignore[arg-type]
-    try:
-        render_ctx = _build_report_render_context(snapshot)
-    except RuntimeError as exc:
-        if "Missing evidence photo" in str(exc):
-            raise PhotoExpiredError(
-                "Evidence photos for this date are no longer available."
-            ) from exc
-        raise
+    render_ctx = _build_report_render_context(snapshot)
     full_html = jinja_env.get_template("report_pdf.html").render(**render_ctx)
     pdf_bytes = _render_html_to_pdf(full_html)
     filename = build_report_filename(prop, "DAILY", work_date.isoformat(), 1)
