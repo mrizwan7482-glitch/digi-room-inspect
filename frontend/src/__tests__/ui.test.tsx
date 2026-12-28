@@ -3,6 +3,7 @@ import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { MemoryRouter, Route, Routes } from "react-router-dom";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { StatusBadge, fmtPct, readSessionPref, resolvePropertyId, todayIsoDate, writeSessionPref } from "../components/Ui";
+import { InspectionVisitPage } from "../features/inspections/InspectionVisitPage";
 import { SupervisorTodayPage } from "../features/inspections/SupervisorPages";
 import { ReportsPage } from "../features/reports/ReportsPage";
 import { RosterPage } from "../features/roster/RosterPage";
@@ -200,5 +201,120 @@ describe("UI primitives", () => {
     );
     const repSelect2 = (await screen.findByDisplayValue("Home2 Residency")) as HTMLSelectElement;
     expect(repSelect2.value).toBe("prop-2");
+  });
+
+  it("blocks submit confirmation popup until required photos for passed areas are uploaded", async () => {
+    window.HTMLElement.prototype.scrollIntoView = vi.fn();
+
+    const makeInspection = (photos: unknown[]) => ({
+      inspection: {
+        id: "insp-deluxe-1",
+        reference: "REF-101",
+        parent_id: null,
+        roster_id: "roster-1",
+        property_id: "prop-1",
+        property_code: "H2A",
+        property_name: "Home2 Apartments",
+        room_number: "101",
+        work_date: "2026-12-28",
+        state: "DRAFT",
+        outcome: null,
+        remarks: null,
+        supervisor_name: "Sam",
+        started_at: "2026-12-28T10:00:00Z",
+        submitted_at: null,
+        version: 1,
+        room_snapshot: {
+          number: "101",
+          floor: "1",
+          room_type_label: "Deluxe Room",
+          room_type_code: "DELUXE",
+          features: { bedrooms: 1, bathrooms: 1, living_area: false, kitchen: false, balcony: false },
+        },
+        checklist_snapshot: {
+          template_version: 1,
+          photo_policy: {
+            min_photos: 2,
+            max_photos: 25,
+            requirements: [
+              { slot: "BEDROOM", label: "Room", accepted_views: ["BEDROOM"] },
+              { slot: "BATHROOM", label: "Washroom", accepted_views: ["BATHROOM"] },
+            ],
+          },
+          items: [
+            { item_key: "bed.1.condition", group: "Room", area_index: 1, label: "Bed & furniture clean", optional: false, order: 1 },
+            { item_key: "bath.1.condition", group: "Bathroom", area_index: 1, label: "Toilet & shower clean", optional: false, order: 2 },
+          ],
+        },
+        answers: [
+          { item_key: "bed.1.condition", result: "PASS", note: null },
+          { item_key: "bath.1.condition", result: "FAIL", note: "Broken towel rail" },
+        ],
+        photos,
+        annotations: [],
+        previous_findings: [],
+      },
+    });
+
+    let currentPhotos: unknown[] = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url === "/api/v1/inspections/insp-deluxe-1") {
+          return makeJsonResponse(makeInspection(currentPhotos));
+        }
+        throw new Error(`Unexpected fetch: ${url}`);
+      }),
+    );
+
+    const qc1 = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const view1 = render(
+      <QueryClientProvider client={qc1}>
+        <MemoryRouter initialEntries={["/app/inspections/insp-deluxe-1"]}>
+          <Routes>
+            <Route path="/app/inspections/:inspectionId" element={<InspectionVisitPage />} />
+          </Routes>
+        </MemoryRouter>
+      </QueryClientProvider>,
+    );
+
+    const submitBtn = await screen.findByRole("button", { name: /Submit \(With corrections\)/i });
+    fireEvent.click(submitBtn);
+
+    expect(screen.queryByText("Submit inspection?")).not.toBeInTheDocument();
+    expect(screen.getByText(/Please upload the required photo\(s\) for all 1 passed area\(s\) before submitting\./i)).toBeInTheDocument();
+    expect(screen.getByText("Upload required photo for this area")).toBeInTheDocument();
+    view1.unmount();
+
+    // Once the passed Room area has its photo uploaded, the confirmation popup opens
+    currentPhotos = [
+      {
+        id: "photo-bed-1",
+        capture_id: "cap-1",
+        view_code: "BEDROOM",
+        width: 800,
+        height: 600,
+        state: "READY",
+        received_at: "2026-12-28T10:05:00Z",
+        url: "/photos/1.jpg",
+        thumb_url: "/photos/1_thumb.jpg",
+      },
+    ];
+    const qc2 = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    render(
+      <QueryClientProvider client={qc2}>
+        <MemoryRouter initialEntries={["/app/inspections/insp-deluxe-1"]}>
+          <Routes>
+            <Route path="/app/inspections/:inspectionId" element={<InspectionVisitPage />} />
+          </Routes>
+        </MemoryRouter>
+      </QueryClientProvider>,
+    );
+
+    const submitBtn2 = await screen.findByRole("button", { name: /Submit \(With corrections\)/i });
+    fireEvent.click(submitBtn2);
+
+    expect(screen.getByText("Submit inspection?")).toBeInTheDocument();
   });
 });

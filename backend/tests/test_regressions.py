@@ -1331,7 +1331,117 @@ def test_on_demand_pdf_identifier_and_cutoff_boundary(db_session, make_client):
     assert err_at_cutoff.json()["code"] == "PHOTO_EXPIRED"
 
 
+def test_daily_report_generated_at_dispatch_time_even_when_auto_mail_off(
+    make_client,
+    db_session: Session,
+):
+    from datetime import date
+
+    from sqlalchemy import select
+
+    from app.core.clock import set_clock_override
+    from app.models import DailyDispatch, Property, Report
+    from app.services.reports import schedule_due_daily_reports
+
+    set_clock_override(lambda: datetime(2026, 12, 18, 10, 0, 0, tzinfo=UTC))
+    seed_user(db_session, name="Admin", email_addr="admin@example.test", password="AdminPassword123!", role="ADMIN")
+    ac = make_client()
+    _, ac_csrf = login_client(ac, "admin@example.test", "AdminPassword123!")
+
+    prop_res = ac.post(
+        "/api/v1/properties",
+        headers={"X-CSRF-Token": ac_csrf},
+        json={
+            "code": "NOEMAIL",
+            "name": "No Email Hotel",
+            "kind": "HOTEL",
+            "timezone": "UTC",
+            "send_at_local": "08:00",
+            "reports_enabled": False,
+        },
+    )
+    assert prop_res.status_code == 201, prop_res.text
+    prop_id = uuid.UUID(prop_res.json()["property"]["id"])
+
+    # Before 08:00 UTC on the next day (2026-12-19 07:30 UTC), nothing is generated yet
+    set_clock_override(lambda: datetime(2026, 12, 19, 7, 30, 0, tzinfo=UTC))
+    early = schedule_due_daily_reports(db_session)
+    assert early["reports_queued"] == 0
+    assert early["dispatches_created"] == 0
+
+    # At/after 08:00 UTC on 2026-12-19, daily report for 2026-12-18 is generated without email dispatch
+    set_clock_override(lambda: datetime(2026, 12, 19, 8, 5, 0, tzinfo=UTC))
+    due = schedule_due_daily_reports(db_session)
+    assert due["reports_queued"] == 1
+    assert due["dispatches_created"] == 0
+
+    report = db_session.scalar(select(Report).where(Report.property_id == prop_id, Report.kind == "DAILY"))
+    assert report is not None
+    assert report.work_date == date(2026, 12, 18)
+    dispatch = db_session.scalar(select(DailyDispatch).where(DailyDispatch.property_id == prop_id))
+    assert dispatch is None
+    prop = db_session.get(Property, prop_id)
+    assert prop is not None
+    assert prop.last_scheduled_date == date(2026, 12, 18)
 
 
+def test_submit_correction_requires_passed_area_photos(db_session: Session, make_client):
+    _, sup1, _, ac, ac_csrf, prop, _, rt_map = _setup_basic_property(db_session, make_client)
+    deluxe_room = ac.post(
+        f"/api/v1/properties/{prop['id']}/rooms",
+        headers={"X-CSRF-Token": ac_csrf},
+        json={"number": "301", "floor": "3", "room_type_id": rt_map["DELUXE"]},
+    )
+    assert deluxe_room.status_code == 201, deluxe_room.text
+
+    c1 = make_client()
+    _, c1_csrf = login_client(c1, "sup1@example.test", "SupPassword123!")
+    roster = {r["room_number"]: r for r in c1.get(f"/api/v1/properties/{prop['id']}/roster").json()["items"]}
+    shift = c1.post(f"/api/v1/properties/{prop['id']}/shifts", headers={"X-CSRF-Token": c1_csrf}).json()["shift"]
+
+    draft = c1.post(
+        f"/api/v1/properties/{prop['id']}/inspections",
+        headers={"X-CSRF-Token": c1_csrf},
+        json={"roster_id": roster["301"]["id"], "shift_id": shift["id"]},
+    ).json()["inspection"]
+
+    answers = []
+    for it in draft["checklist_snapshot"]["items"]:
+        if it["item_key"] == "bath.1.condition":
+            answers.append({"item_key": it["item_key"], "result": "FAIL", "note": "Leaking tap"})
+        else:
+            answers.append({"item_key": it["item_key"], "result": "PASS", "note": None})
+
+    ver = c1.patch(
+        f"/api/v1/inspections/{draft['id']}",
+        headers={"X-CSRF-Token": c1_csrf},
+        json={"version": draft["version"], "answers": answers},
+    ).json()["version"]
+
+    # Missing BEDROOM photo for PASS Room must fail with 422 even when Bathroom is FAIL
+    missing_photo_sub = c1.post(
+        f"/api/v1/inspections/{draft['id']}/submit",
+        headers={"X-CSRF-Token": c1_csrf, "Idempotency-Key": str(uuid.uuid4())},
+        json={"version": ver, "outcome": "REQUIRES_CORRECTION"},
+    )
+    assert missing_photo_sub.status_code == 422
+    assert "Room photo required" in missing_photo_sub.json()["fields"]["photos"]
+
+    # Uploading BEDROOM photo allows REQUIRES_CORRECTION submission without requiring optional Bathroom fail photo
+    j1 = make_synthetic_jpeg("bed", (40, 90, 130))
+    ver = c1.post(
+        f"/api/v1/inspections/{draft['id']}/photos",
+        headers={"X-CSRF-Token": c1_csrf},
+        files={"file": ("1.jpg", j1, "image/jpeg")},
+        data={"capture_id": str(uuid.uuid4()), "view_code": "BEDROOM", "version": str(ver)},
+    ).json()["version"]
+
+    ok_sub = c1.post(
+        f"/api/v1/inspections/{draft['id']}/submit",
+        headers={"X-CSRF-Token": c1_csrf, "Idempotency-Key": str(uuid.uuid4())},
+        json={"version": ver, "outcome": "REQUIRES_CORRECTION"},
+    )
+    assert ok_sub.status_code == 200, ok_sub.text
+    assert ok_sub.json()["outcome"] == "REQUIRES_CORRECTION"
 
 

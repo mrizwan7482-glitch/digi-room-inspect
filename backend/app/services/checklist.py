@@ -62,6 +62,43 @@ def required_photo_policy(features: dict[str, Any], room_type_code: str = "") ->
     }
 
 
+def _group_area_view(group_name: str) -> str | None:
+    if group_name.startswith("Room"):
+        return "BEDROOM"
+    if group_name.startswith("Bathroom"):
+        return "BATHROOM"
+    if group_name == "Common hall":
+        return "LIVING"
+    if group_name == "Kitchen":
+        return "KITCHEN"
+    return None
+
+
+def passed_area_photo_requirements(
+    items: list[dict[str, Any]],
+    answer_results: dict[str, str],
+    base_requirements: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Return photo requirements for areas whose condition check was marked PASS."""
+    first_item_by_group: dict[str, str] = {}
+    for item in items:
+        group = str(item.get("group", ""))
+        if group and group not in first_item_by_group:
+            first_item_by_group[group] = str(item["item_key"])
+
+    passed_views: set[str] = set()
+    for group, first_key in first_item_by_group.items():
+        area_view = _group_area_view(group)
+        if area_view and answer_results.get(first_key) == "PASS":
+            passed_views.add(area_view)
+
+    return [
+        req
+        for req in base_requirements
+        if any(v in passed_views for v in req.get("accepted_views", []))
+    ]
+
+
 def validate_photo_views(
     view_codes: list[str],
     features: dict[str, Any],
