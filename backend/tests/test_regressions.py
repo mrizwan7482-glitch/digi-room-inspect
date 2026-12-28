@@ -1418,7 +1418,7 @@ def test_submit_correction_requires_passed_area_photos(db_session: Session, make
         json={"version": draft["version"], "answers": answers},
     ).json()["version"]
 
-    # Missing BEDROOM photo for PASS Room must fail with 422 even when Bathroom is FAIL
+    # Missing both BEDROOM and BATHROOM photos must fail with 422
     missing_photo_sub = c1.post(
         f"/api/v1/inspections/{draft['id']}/submit",
         headers={"X-CSRF-Token": c1_csrf, "Idempotency-Key": str(uuid.uuid4())},
@@ -1426,14 +1426,32 @@ def test_submit_correction_requires_passed_area_photos(db_session: Session, make
     )
     assert missing_photo_sub.status_code == 422
     assert "Room photo required" in missing_photo_sub.json()["fields"]["photos"]
+    assert "Washroom photo required" in missing_photo_sub.json()["fields"]["photos"]
 
-    # Uploading BEDROOM photo allows REQUIRES_CORRECTION submission without requiring optional Bathroom fail photo
+    # Uploading only BEDROOM photo must STILL fail with 422 because failed Bathroom also requires its area photo
     j1 = make_synthetic_jpeg("bed", (40, 90, 130))
     ver = c1.post(
         f"/api/v1/inspections/{draft['id']}/photos",
         headers={"X-CSRF-Token": c1_csrf},
         files={"file": ("1.jpg", j1, "image/jpeg")},
         data={"capture_id": str(uuid.uuid4()), "view_code": "BEDROOM", "version": str(ver)},
+    ).json()["version"]
+
+    still_missing_bath = c1.post(
+        f"/api/v1/inspections/{draft['id']}/submit",
+        headers={"X-CSRF-Token": c1_csrf, "Idempotency-Key": str(uuid.uuid4())},
+        json={"version": ver, "outcome": "REQUIRES_CORRECTION"},
+    )
+    assert still_missing_bath.status_code == 422
+    assert "Washroom photo required" in still_missing_bath.json()["fields"]["photos"]
+
+    # Uploading BATHROOM photo too allows REQUIRES_CORRECTION submission
+    j2 = make_synthetic_jpeg("bath", (80, 110, 150))
+    ver = c1.post(
+        f"/api/v1/inspections/{draft['id']}/photos",
+        headers={"X-CSRF-Token": c1_csrf},
+        files={"file": ("2.jpg", j2, "image/jpeg")},
+        data={"capture_id": str(uuid.uuid4()), "view_code": "BATHROOM", "version": str(ver)},
     ).json()["version"]
 
     ok_sub = c1.post(
