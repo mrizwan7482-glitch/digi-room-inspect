@@ -8,6 +8,8 @@ from app.services.checklist import (
     decide,
     default_checklist_definition,
     expand_checklist,
+    passed_area_photo_requirements,
+    required_photo_policy,
     validate_photo_views,
 )
 from app.services.images import process_uploaded_photo
@@ -80,6 +82,41 @@ def test_photo_view_policy():
     assert validate_photo_views(["BEDROOM", "BATHROOM"], {"kitchen": False, "living_area": False}, "DELUXE") == []
     # Photos are non-mandatory when checklist has failures
     assert validate_photo_views([], {"kitchen": True, "living_area": True}, "BHK2", has_fail=True) == []
+
+    # Passed-area photo requirements: if Room is PASS and Bathroom is FAIL, Room photo is still required
+    deluxe_exp = expand_checklist(
+        default_checklist_definition(),
+        {"bedrooms": 1, "bathrooms": 1, "living_area": False, "kitchen": False, "balcony": False},
+        "DELUXE",
+        1,
+    )
+    reqs = passed_area_photo_requirements(
+        deluxe_exp["items"],
+        {"bed.1.condition": "PASS", "bath.1.condition": "FAIL"},
+        deluxe_exp["photo_policy"]["requirements"],
+    )
+    assert [r["slot"] for r in reqs] == ["BEDROOM"]
+    assert validate_photo_views([], {"kitchen": False, "living_area": False}, "DELUXE", has_fail=False, requirements=reqs) == [
+        "Room photo required"
+    ]
+    assert validate_photo_views(["BEDROOM"], {"kitchen": False, "living_area": False}, "DELUXE", has_fail=False, requirements=reqs) == []
+
+    # Works for multi-room types (e.g. BHK2 with Room 1 PASS, Bathroom 1 FAIL, Bathroom 2 PASS, Common hall PASS, Kitchen FAIL)
+    bhk2_feats = {"bedrooms": 2, "bathrooms": 2, "living_area": True, "kitchen": True, "balcony": False}
+    bhk2_exp = expand_checklist(default_checklist_definition(), bhk2_feats, "BHK2", 1)
+    bhk2_reqs = passed_area_photo_requirements(
+        bhk2_exp["items"],
+        {
+            "bed.1.condition": "PASS",
+            "bed.2.condition": "FAIL",
+            "bath.1.condition": "FAIL",
+            "bath.2.condition": "PASS",
+            "living.hall": "PASS",
+            "kitchen.cleanliness": "FAIL",
+        },
+        required_photo_policy(bhk2_feats, "BHK2")["requirements"],
+    )
+    assert [r["slot"] for r in bhk2_reqs] == ["BEDROOM", "BATHROOM", "LIVING"]
 
 
 def test_image_processing_strips_and_thumbs():

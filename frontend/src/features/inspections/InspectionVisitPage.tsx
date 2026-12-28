@@ -70,6 +70,34 @@ const VIEW_LABELS: Record<string, string> = {
   OVERVIEW: "General / overall",
 };
 
+function getAreaView(groupName: string): string | null {
+  if (groupName.startsWith("Room")) return "BEDROOM";
+  if (groupName.startsWith("Bathroom")) return "BATHROOM";
+  if (groupName === "Common hall") return "LIVING";
+  if (groupName === "Kitchen") return "KITCHEN";
+  return null;
+}
+
+function getItemInlinePhotos(
+  photos: PhotoItem[],
+  itemPhotoMap: Record<string, string[]>,
+  itemKey: string,
+  idx: number,
+  isFirstGroupForView: boolean,
+  areaView: string | null,
+): PhotoItem[] {
+  const mappedIds = itemPhotoMap[itemKey] || [];
+  return photos.filter(
+    (p) =>
+      mappedIds.includes(p.id) ||
+      (idx === 0 &&
+        isFirstGroupForView &&
+        areaView &&
+        p.view_code === areaView &&
+        Object.values(itemPhotoMap).every((ids) => !ids.includes(p.id))),
+  );
+}
+
 export function InspectionVisitPage() {
   const { inspectionId = "", propertyId = "", rosterId = "" } = useParams();
   const navigate = useNavigate();
@@ -286,6 +314,28 @@ function DraftEditor({
     return Array.from(map.entries());
   }, [items]);
 
+  const unmappedTargetGroupByView = useMemo(() => {
+    const map: Record<string, string> = {};
+    for (const [groupName, groupItems] of groups) {
+      const areaView = getAreaView(groupName);
+      if (!areaView) continue;
+      if (!map[areaView]) {
+        map[areaView] = groupName;
+        continue;
+      }
+      const prevFirstKey = groups.find(([g]) => g === map[areaView])?.[1]?.[0]?.item_key;
+      const currFirstKey = groupItems[0]?.item_key;
+      if (
+        currFirstKey &&
+        answers[currFirstKey]?.result === "PASS" &&
+        (!prevFirstKey || answers[prevFirstKey]?.result !== "PASS")
+      ) {
+        map[areaView] = groupName;
+      }
+    }
+    return map;
+  }, [groups, answers]);
+
   const ensureDraftId = useCallback(async (): Promise<string> => {
     if (draftIdRef.current) return draftIdRef.current;
     if (createDraftPromiseRef.current) return createDraftPromiseRef.current;
@@ -449,6 +499,24 @@ function DraftEditor({
           ...curr,
           [chosenItemKey]: [...(curr[chosenItemKey] || []), res.photo.id],
         }));
+        setFieldErrors((curr) => {
+          if (!curr[chosenItemKey]) return curr;
+          const next = { ...curr };
+          delete next[chosenItemKey];
+          return next;
+        });
+      } else {
+        setFieldErrors((curr) => {
+          const next = { ...curr };
+          let changed = false;
+          for (const it of items) {
+            if (getAreaView(it.group) === chosenView && next[it.item_key]) {
+              delete next[it.item_key];
+              changed = true;
+            }
+          }
+          return changed ? next : curr;
+        });
       }
       replacePhotoIdRef.current = null;
       pendingItemKeyRef.current = null;
@@ -490,6 +558,8 @@ function DraftEditor({
 
     const localErrors: Record<string, string> = {};
     let unansweredCount = 0;
+    let missingNoteCount = 0;
+    let missingPhotoCount = 0;
     let firstInvalidKey: string | null = null;
     for (const it of items) {
       const a = answers[it.item_key];
@@ -499,7 +569,31 @@ function DraftEditor({
         if (!firstInvalidKey) firstInvalidKey = it.item_key;
       } else if (a.result === "FAIL" && !a.note.trim()) {
         localErrors[it.item_key] = "Add an actionable failure note";
+        missingNoteCount += 1;
         if (!firstInvalidKey) firstInvalidKey = it.item_key;
+      }
+    }
+
+    for (const [groupName, groupItems] of groups) {
+      const areaView = getAreaView(groupName);
+      const isFirstGroupForView = areaView ? unmappedTargetGroupByView[areaView] === groupName : false;
+      const firstItem = groupItems[0];
+      if (!firstItem || !areaView) continue;
+      const a = answers[firstItem.item_key];
+      if (a?.result === "PASS") {
+        const inlinePhotos = getItemInlinePhotos(
+          photos,
+          itemPhotoMap,
+          firstItem.item_key,
+          0,
+          isFirstGroupForView,
+          areaView,
+        );
+        if (inlinePhotos.length === 0) {
+          localErrors[firstItem.item_key] = "Upload required photo for this area";
+          missingPhotoCount += 1;
+          if (!firstInvalidKey) firstInvalidKey = firstItem.item_key;
+        }
       }
     }
 
@@ -508,7 +602,9 @@ function DraftEditor({
       setError(
         unansweredCount > 0
           ? `Please select Pass or Fail for all ${unansweredCount} remaining check(s) before submitting.`
-          : "Please add a failure note for every failed check before submitting.",
+          : missingNoteCount > 0
+            ? "Please add a failure note for every failed check before submitting."
+            : `Please upload the required photo(s) for all ${missingPhotoCount} passed area(s) before submitting.`,
       );
       if (firstInvalidKey) {
         document
@@ -659,20 +755,9 @@ function DraftEditor({
       />
 
       <div className="stack">
-        {(() => {
-          const seenViews = new Set<string>();
-          return groups.map(([groupName, groupItems]) => {
-          const areaView = groupName.startsWith("Room")
-            ? "BEDROOM"
-            : groupName.startsWith("Bathroom")
-              ? "BATHROOM"
-              : groupName === "Common hall"
-                ? "LIVING"
-                : groupName === "Kitchen"
-                  ? "KITCHEN"
-                  : null;
-          const isFirstGroupForView = areaView ? !seenViews.has(areaView) : false;
-          if (areaView) seenViews.add(areaView);
+        {groups.map(([groupName, groupItems]) => {
+          const areaView = getAreaView(groupName);
+          const isFirstGroupForView = areaView ? unmappedTargetGroupByView[areaView] === groupName : false;
           return (
           <section key={groupName} className="stack">
             <h2 style={{ margin: "0.4rem 0 0", fontSize: "1rem", color: "var(--text-muted)" }}>
@@ -681,15 +766,13 @@ function DraftEditor({
             {groupItems.map((it, idx) => {
               const ans = answers[it.item_key];
               const stateClass = ans ? ans.result.toLowerCase() : "";
-              const mappedIds = itemPhotoMap[it.item_key] || [];
-              const inlinePhotos = photos.filter(
-                (p) =>
-                  mappedIds.includes(p.id) ||
-                  (idx === 0 &&
-                    isFirstGroupForView &&
-                    areaView &&
-                    p.view_code === areaView &&
-                    Object.values(itemPhotoMap).every((ids) => !ids.includes(p.id))),
+              const inlinePhotos = getItemInlinePhotos(
+                photos,
+                itemPhotoMap,
+                it.item_key,
+                idx,
+                isFirstGroupForView,
+                areaView,
               );
               const itemPhotoCount = inlinePhotos.length;
               return (
@@ -850,8 +933,7 @@ function DraftEditor({
             })}
           </section>
           );
-        });
-        })()}
+        })}
 
         <div className="card stack" style={{ gap: "0.75rem" }}>
           <label htmlFor="overall-remarks" style={{ fontWeight: 600, margin: 0 }}>

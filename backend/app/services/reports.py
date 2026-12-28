@@ -766,10 +766,15 @@ def execute_build_report(db: Session, report_id: uuid.UUID) -> Report:
 
 
 def schedule_due_daily_reports(db: Session) -> dict[str, int]:
-    """Scan enabled active properties for closed local days past send_at_local."""
+    """Scan active properties for closed local days past send_at_local.
+
+    Daily PDFs are always generated at send_at_local even when auto-email
+    (reports_enabled) is off or no admin recipients are configured; email
+    dispatches are only queued when reports_enabled is True.
+    """
     now = now_utc()
     props = db.scalars(
-        select(Property).where(Property.active.is_(True), Property.reports_enabled.is_(True))
+        select(Property).where(Property.active.is_(True))
     ).all()
 
     reports_queued = 0
@@ -801,27 +806,28 @@ def schedule_due_daily_reports(db: Session) -> dict[str, int]:
             if report.state == "QUEUED":
                 reports_queued += 1
 
-            # Create unique automatic DailyDispatch once per (property_id, work_date)
-            dispatch_stmt = (
-                pg_insert(DailyDispatch)
-                .values(
-                    id=uuid.uuid4(),
-                    property_id=prop.id,
-                    work_date=d,
-                    report_id=report.id,
+            if prop.reports_enabled:
+                # Create unique automatic DailyDispatch once per (property_id, work_date)
+                dispatch_stmt = (
+                    pg_insert(DailyDispatch)
+                    .values(
+                        id=uuid.uuid4(),
+                        property_id=prop.id,
+                        work_date=d,
+                        report_id=report.id,
+                    )
+                    .on_conflict_do_nothing(constraint="uq_daily_dispatch_prop_date")
+                    .returning(DailyDispatch.id)
                 )
-                .on_conflict_do_nothing(constraint="uq_daily_dispatch_prop_date")
-                .returning(DailyDispatch.id)
-            )
-            dispatch_id = db.execute(dispatch_stmt).scalar_one_or_none()
-            if dispatch_id is not None:
-                dispatches_created += 1
-                enqueue_job(
-                    db,
-                    kind="DISPATCH_DAILY",
-                    dedupe_key=f"dispatch:{prop.id}:{d.isoformat()}",
-                    payload={"dispatch_id": str(dispatch_id), "report_id": str(report.id)},
-                )
+                dispatch_id = db.execute(dispatch_stmt).scalar_one_or_none()
+                if dispatch_id is not None:
+                    dispatches_created += 1
+                    enqueue_job(
+                        db,
+                        kind="DISPATCH_DAILY",
+                        dedupe_key=f"dispatch:{prop.id}:{d.isoformat()}",
+                        payload={"dispatch_id": str(dispatch_id), "report_id": str(report.id)},
+                    )
 
             prop.last_scheduled_date = d
             d += timedelta(days=1)
