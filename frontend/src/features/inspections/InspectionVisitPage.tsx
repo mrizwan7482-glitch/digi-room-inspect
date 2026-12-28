@@ -62,7 +62,7 @@ interface InspectionDetail {
 
 const VIEW_LABELS: Record<string, string> = {
   BEDROOM: "Room",
-  BATHROOM: "Washroom",
+  BATHROOM: "Bathroom",
   LIVING: "Common hall",
   KITCHEN: "Kitchen",
   BALCONY: "Balcony",
@@ -391,6 +391,16 @@ function DraftEditor({
     return map;
   }, [groups, itemPhotoMap]);
 
+  const activePhotoRequirements = useMemo(() => {
+    const reqs = initial.checklist_snapshot.photo_policy.requirements;
+    const views = new Set<string>();
+    for (const [groupName] of groups) {
+      const areaView = getAreaView(groupName);
+      if (areaView) views.add(areaView);
+    }
+    return reqs.filter((req) => req.accepted_views.some((v) => views.has(v)));
+  }, [initial.checklist_snapshot.photo_policy.requirements, groups]);
+
   const ensureDraftId = useCallback(async (): Promise<string> => {
     if (draftIdRef.current) return draftIdRef.current;
     if (createDraftPromiseRef.current) return createDraftPromiseRef.current;
@@ -511,6 +521,19 @@ function DraftEditor({
     }
   };
 
+  const removePhotoFromMap = useCallback((photoId: string) => {
+    setItemPhotoMap((curr) => {
+      let changed = false;
+      const next: Record<string, string[]> = {};
+      for (const [k, ids] of Object.entries(curr)) {
+        const filtered = ids.filter((id) => id !== photoId);
+        if (filtered.length !== ids.length) changed = true;
+        if (filtered.length > 0) next[k] = filtered;
+      }
+      return changed ? next : curr;
+    });
+  }, []);
+
   const onPhotoSelected = async (file: File | null) => {
     if (!file) {
       replacePhotoIdRef.current = null;
@@ -537,6 +560,7 @@ function DraftEditor({
         );
         versionRef.current = delRes.version;
         setPhotos((curr) => curr.filter((p) => p.id !== toReplace));
+        removePhotoFromMap(toReplace);
       }
       const fd = new FormData();
       fd.append("file", blob, "capture.jpg");
@@ -597,6 +621,7 @@ function DraftEditor({
       );
       versionRef.current = res.version;
       setPhotos((curr) => curr.filter((p) => p.id !== photoId));
+      removePhotoFromMap(photoId);
     } catch (err) {
       setError(err instanceof ApiError ? err.message : "Could not remove photo.");
     }
@@ -632,32 +657,26 @@ function DraftEditor({
     for (const [groupName, groupItems] of groups) {
       const areaView = getAreaView(groupName);
       const isFirstGroupForView = areaView ? unmappedTargetGroupByView[areaView] === groupName : false;
-      groupItems.forEach((it, idx) => {
-        const a = answers[it.item_key];
-        const isRequiredArea = idx === 0 && areaView !== null;
-        const isFailedItem = a?.result === "FAIL";
-        if (!isRequiredArea && !isFailedItem) return;
-        const inlinePhotos = getItemInlinePhotos(
-          photos,
-          itemPhotoMap,
-          it.item_key,
-          idx,
-          isFirstGroupForView,
-          areaView,
-        );
-        if (inlinePhotos.length === 0) {
-          missingPhotoCount += 1;
-          if (!localErrors[it.item_key]) {
-            localErrors[it.item_key] = isFailedItem
-              ? "Upload required photo for this failed item"
-              : "Upload required photo for this area";
-          }
-          if (!firstInvalidKey) firstInvalidKey = it.item_key;
+      const firstItem = groupItems[0];
+      if (!firstItem || !areaView) continue;
+      const inlinePhotos = getItemInlinePhotos(
+        photos,
+        itemPhotoMap,
+        firstItem.item_key,
+        0,
+        isFirstGroupForView,
+        areaView,
+      );
+      if (inlinePhotos.length === 0) {
+        missingPhotoCount += 1;
+        if (!localErrors[firstItem.item_key]) {
+          localErrors[firstItem.item_key] = "Upload required photo for this area";
         }
-      });
+        if (!firstInvalidKey) firstInvalidKey = firstItem.item_key;
+      }
     }
 
-    const missingPolicyReqs = initial.checklist_snapshot.photo_policy.requirements.filter(
+    const missingPolicyReqs = activePhotoRequirements.filter(
       (req) => !photos.some((p) => req.accepted_views.includes(p.view_code)),
     );
     if (missingPolicyReqs.length > 0 && missingPhotoCount === 0) {
@@ -672,7 +691,7 @@ function DraftEditor({
           ? `Please select Pass or Fail for all ${unansweredCount} remaining check(s) before submitting.`
           : missingNoteCount > 0
             ? "Please add a failure note for every failed check before submitting."
-            : `Please upload all required area and failed item photo(s) (${missingPhotoCount} remaining) before submitting.`,
+            : `Please upload the required area photo(s) (${missingPhotoCount} remaining) before submitting.`,
       );
       if (firstInvalidKey) {
         document
@@ -770,7 +789,7 @@ function DraftEditor({
   return (
     <div className="stack" style={{ paddingBottom: "4.5rem" }}>
       <div className="sticky-room-bar">
-        <div>
+        <div className="sticky-room-info">
           <strong style={{ fontSize: "1.05rem" }}>
             {initial.property_name || initial.property_code} · Room {initial.room_snapshot.number}
             {initial.room_snapshot.room_type_label ? ` (${initial.room_snapshot.room_type_label})` : ""}
@@ -779,30 +798,32 @@ function DraftEditor({
             {answeredCount}/{items.length} checks · {photos.length} photo{photos.length === 1 ? "" : "s"}
           </div>
         </div>
-        <div className="row" style={{ gap: "0.5rem" }}>
+        <div className="sticky-room-actions">
           <span className="small muted" role="status">{saveStatus}</span>
-          {(answeredCount > 0 || remarks.trim().length > 0) && (
+          <div className="sticky-room-btns">
+            {(answeredCount > 0 || remarks.trim().length > 0) && (
+              <button
+                type="button"
+                className="btn btn-sm"
+                onClick={() => setResetTarget({ scope: "ALL" })}
+              >
+                <RotateCcw size={14} /> Reset
+              </button>
+            )}
             <button
               type="button"
-              className="btn btn-sm"
-              onClick={() => setResetTarget({ scope: "ALL" })}
+              className="btn btn-danger btn-sm"
+              onClick={() => setConfirmDiscard(true)}
             >
-              <RotateCcw size={14} /> Reset
+              Discard
             </button>
-          )}
-          <button
-            type="button"
-            className="btn btn-danger btn-sm"
-            onClick={() => setConfirmDiscard(true)}
-          >
-            Discard
-          </button>
+          </div>
         </div>
       </div>
 
       {initial.previous_findings.length > 0 && (
         <div className="banner banner-warn stack" style={{ gap: "0.25rem" }}>
-          <strong>Reinspection — only previous correction item(s) shown. Capture required area and any failed item photo(s):</strong>
+          <strong>Reinspection — only previous correction item(s) shown. Capture required area photo(s):</strong>
           {initial.previous_findings.map((pf) => (
             <div key={pf.item_key} className="small">• {pf.group}: {pf.note || pf.label}</div>
           ))}
@@ -872,16 +893,14 @@ function DraftEditor({
                     {idx === 0 && areaView && ans?.result === "PASS" && (
                       <div className="row-between" style={{ gap: "0.5rem", flexWrap: "wrap", paddingTop: "0.25rem" }}>
                         <span className="small" style={{ color: itemPhotoCount > 0 ? "var(--ok)" : "var(--text-muted)" }}>
-                          {itemPhotoCount >= 2
-                            ? "✓ 2/2 photos captured (max)"
-                            : itemPhotoCount === 1
-                              ? "✓ 1 photo captured"
-                              : "Photo required for this area"}
+                          {itemPhotoCount >= 1
+                            ? "✓ 1/1 photo captured (max)"
+                            : "Photo required for this area"}
                         </span>
                         <button
                           type="button"
                           className="btn btn-sm"
-                          disabled={itemPhotoCount >= 2 || photos.length >= 25 || uploading}
+                          disabled={itemPhotoCount >= 1 || photos.length >= 25 || uploading}
                           onClick={() => openCamera(areaView, null, it.item_key)}
                           style={{
                             whiteSpace: "nowrap",
@@ -889,7 +908,7 @@ function DraftEditor({
                             color: itemPhotoCount > 0 ? "var(--ok)" : undefined,
                           }}
                         >
-                          <Camera size={14} /> {uploading ? "Uploading..." : itemPhotoCount >= 2 ? "Max 2 reached" : itemPhotoCount > 0 ? "Add photo" : "Capture photo"}
+                          <Camera size={14} /> {uploading ? "Uploading..." : itemPhotoCount >= 1 ? "Max 1 reached" : "Capture photo"}
                         </button>
                       </div>
                     )}
@@ -946,37 +965,56 @@ function DraftEditor({
                     )}
                   {ans?.result === "FAIL" && (
                     <div className="field">
-                      <label htmlFor={`note-${it.item_key}`}>
-                        Failure note (required)
-                      </label>
+                      <div className="row-between">
+                        <label htmlFor={`note-${it.item_key}`}>
+                          Failure note (required)
+                        </label>
+                        <span
+                          className="small muted"
+                          style={{
+                            color: ans.note.length >= 150 ? "var(--danger)" : ans.note.length >= 125 ? "var(--warn)" : undefined,
+                          }}
+                        >
+                          {ans.note.length}/150
+                        </span>
+                      </div>
                       <div className="row" style={{ gap: "0.4rem", alignItems: "flex-end" }}>
                         <input
                           id={`note-${it.item_key}`}
                           className="input"
                           style={{ flex: 1 }}
-                          maxLength={500}
+                          maxLength={150}
                           placeholder="e.g. Stained hand towel on rail"
                           value={ans.note}
                           onChange={(e) => setItemNote(it.item_key, e.target.value)}
                         />
                         <div style={{ display: "flex", flexDirection: "column", alignItems: "center", gap: "0.15rem" }}>
-                          <span
-                            className="small"
-                            style={{
-                              fontSize: "0.72rem",
-                              lineHeight: 1,
-                              fontWeight: 600,
-                              color: itemPhotoCount > 0 ? "var(--ok)" : "var(--danger)",
-                            }}
-                          >
-                            {itemPhotoCount > 0 ? "✓ Captured" : "Photo required"}
-                          </span>
+                          {idx === 0 && areaView ? (
+                            <span
+                              className="small"
+                              style={{
+                                fontSize: "0.72rem",
+                                lineHeight: 1,
+                                fontWeight: 600,
+                                color: itemPhotoCount > 0 ? "var(--ok)" : "var(--danger)",
+                              }}
+                            >
+                              {itemPhotoCount > 0 ? "✓ Captured" : "Photo required"}
+                            </span>
+                          ) : (
+                            <span
+                              className="small muted"
+                              style={{ fontSize: "0.72rem", lineHeight: 1, fontWeight: 600 }}
+                            >
+                              Optional
+                            </span>
+                          )}
                           <button
                             type="button"
                             className="btn btn-sm"
                             title="Capture issue photo"
                             aria-label="Capture issue photo"
-                            disabled={itemPhotoCount >= 3 || photos.length >= 25 || uploading}
+                            disabled={itemPhotoCount >= 2 || photos.length >= 25 || uploading}
                             onClick={() => openCamera(areaView || "OVERVIEW", null, it.item_key)}
                             style={{
                               whiteSpace: "nowrap",
@@ -987,8 +1025,8 @@ function DraftEditor({
                             <Camera size={16} />{" "}
                             {uploading
                               ? "Uploading..."
-                              : itemPhotoCount >= 3
-                                ? "Max 3 reached"
+                              : itemPhotoCount >= 2
+                                ? "Max 2 reached"
                                 : itemPhotoCount > 0
                                   ? "Add photo"
                                   : "Photo"}
@@ -997,8 +1035,8 @@ function DraftEditor({
                       </div>
                       {itemPhotoCount > 0 && (
                         <span className="small" style={{ color: "var(--ok)" }}>
-                          {itemPhotoCount >= 3
-                            ? "✓ 3/3 photos captured (max)"
+                          {itemPhotoCount >= 2
+                            ? "✓ 2/2 photos captured (max)"
                             : `✓ ${itemPhotoCount} photo${itemPhotoCount === 1 ? "" : "s"} captured`}
                         </span>
                       )}
@@ -1025,17 +1063,42 @@ function DraftEditor({
             onChange={(e) => setRemarks(e.target.value)}
             onBlur={() => enqueueSave([], remarks)}
           />
-          {initial.checklist_snapshot.photo_policy.requirements.length > 0 && (
+          {activePhotoRequirements.length > 0 && (
             <div className="stack" style={{ gap: "0.35rem" }}>
               <div className="small" style={{ fontWeight: 600 }}>
                 Required area photos (tap to capture):
               </div>
               <div className="row" style={{ flexWrap: "wrap", gap: "0.4rem" }}>
-                {initial.checklist_snapshot.photo_policy.requirements.map((req) => {
-                  const satisfied = photos.some((p) => req.accepted_views.includes(p.view_code));
+                {activePhotoRequirements.map((req) => {
+                  const matchingGroups = groups.filter(([groupName]) => {
+                    const av = getAreaView(groupName);
+                    return av !== null && req.accepted_views.includes(av);
+                  });
+                  const groupStates = matchingGroups.map(([groupName, groupItems]) => {
+                    const areaView = getAreaView(groupName)!;
+                    const firstItem = groupItems[0];
+                    const isFirst = unmappedTargetGroupByView[areaView] === groupName;
+                    const count = firstItem
+                      ? getItemInlinePhotos(photos, itemPhotoMap, firstItem.item_key, 0, isFirst, areaView).length
+                      : 0;
+                    const isFail = firstItem ? answers[firstItem.item_key]?.result === "FAIL" : false;
+                    const maxAllowed = isFail ? 2 : 1;
+                    return { itemKey: firstItem?.item_key || null, count, maxAllowed };
+                  });
+                  const satisfied =
+                    groupStates.length > 0
+                      ? groupStates.every((g) => g.count > 0)
+                      : photos.some((p) => req.accepted_views.includes(p.view_code));
+                  const allAtMax = groupStates.length > 0 && groupStates.every((g) => g.count >= g.maxAllowed);
+                  const targetItem =
+                    groupStates.find((g) => g.count === 0) ||
+                    groupStates.find((g) => g.count < g.maxAllowed) ||
+                    groupStates[0];
                   const chipLabel = req.slot === "LIVING" || req.accepted_views.includes("LIVING")
                     ? "Common hall"
-                    : req.label;
+                    : req.slot === "BATHROOM" || req.accepted_views.includes("BATHROOM")
+                      ? "Bathroom"
+                      : req.label;
                   return (
                     <button
                       key={req.slot}
@@ -1045,8 +1108,8 @@ function DraftEditor({
                         borderColor: satisfied ? "var(--ok)" : undefined,
                         color: satisfied ? "var(--ok)" : undefined,
                       }}
-                      disabled={photos.length >= 25 || uploading}
-                      onClick={() => openCamera(req.accepted_views[0] || "OVERVIEW")}
+                      disabled={allAtMax || photos.length >= 25 || uploading}
+                      onClick={() => openCamera(req.accepted_views[0] || "OVERVIEW", null, targetItem?.itemKey || null)}
                     >
                       <Camera size={14} /> {satisfied ? "✓" : "○"} {chipLabel}
                     </button>
@@ -1059,8 +1122,15 @@ function DraftEditor({
           {photos.length > 0 && (
             <div className="photo-grid">
               {photos.map((p) => {
+                const isUnmapped = Object.values(itemPhotoMap).every((ids) => !ids.includes(p.id));
                 const linkedEntry = Object.entries(itemPhotoMap).find(([, ids]) => ids.includes(p.id));
-                const linkedItem = linkedEntry ? items.find((it) => it.item_key === linkedEntry[0]) : undefined;
+                const targetGroupName = isUnmapped ? unmappedTargetGroupByView[p.view_code] : undefined;
+                const fallbackItem = targetGroupName
+                  ? groups.find(([g]) => g === targetGroupName)?.[1]?.[0]
+                  : undefined;
+                const linkedItem = linkedEntry
+                  ? items.find((it) => it.item_key === linkedEntry[0])
+                  : fallbackItem;
                 const linkedAns = linkedItem ? answers[linkedItem.item_key] : undefined;
                 const isFailPhoto = linkedAns?.result === "FAIL" || p.view_code === "DEFECT";
                 const cardLabel = linkedItem?.group || VIEW_LABELS[p.view_code] || p.view_code;

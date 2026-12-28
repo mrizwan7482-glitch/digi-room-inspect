@@ -158,7 +158,8 @@ export function SupervisorTodayPage() {
   const [bulkSubSelected, setBulkSubSelected] = useState<Record<string, string[]>>({});
   const [bulkExpanded, setBulkExpanded] = useState<Record<string, boolean>>({});
   const [bulkReason, setBulkReason] = useState("");
-  const [pdfDate, setPdfDate] = useState("");
+  const [selectedDate, setSelectedDate] = useState("");
+  const [todayWorkDate, setTodayWorkDate] = useState("");
   const [downloadingPdf, setDownloadingPdf] = useState(false);
 
   const { data: myPropsData } = useQuery({
@@ -170,18 +171,27 @@ export function SupervisorTodayPage() {
     queryFn: () => apiFetch<{ property: Property }>(`/properties/${propertyId}`),
   });
   const { data: rosterData, isLoading } = useQuery({
-    queryKey: ["roster", propertyId],
+    queryKey: ["roster", propertyId, selectedDate || "today"],
     queryFn: () =>
       apiFetch<{ work_date: string; totals: Record<string, number>; items: RosterItem[] }>(
-        `/properties/${propertyId}/roster`,
+        selectedDate
+          ? `/properties/${propertyId}/roster?date=${encodeURIComponent(selectedDate)}`
+          : `/properties/${propertyId}/roster`,
       ),
   });
 
   const myProps = myPropsData?.items || [];
 
   useEffect(() => {
-    setPdfDate("");
+    setSelectedDate("");
+    setTodayWorkDate("");
   }, [propertyId]);
+
+  useEffect(() => {
+    if (!selectedDate && rosterData?.work_date) {
+      setTodayWorkDate(rosterData.work_date);
+    }
+  }, [selectedDate, rosterData?.work_date]);
 
   useEffect(() => {
     if (myPropsData && propertyId && !myPropsData.items.some((p) => p.id === propertyId)) {
@@ -189,7 +199,13 @@ export function SupervisorTodayPage() {
     }
   }, [myPropsData, propertyId, navigate]);
 
+  const currentProp = myProps.find((p) => p.id === propertyId) || propData?.property;
+  const maxPdfDate = todayWorkDate || currentProp?.local_date || todayIsoDate(currentProp?.timezone);
+  const effectivePdfDate = selectedDate || rosterData?.work_date || maxPdfDate;
+  const isPastDate = Boolean(effectivePdfDate && maxPdfDate && effectivePdfDate < maxPdfDate);
+
   const startOrResume = (item: RosterItem) => {
+    if (isPastDate) return;
     setError(null);
     if (item.active_draft?.is_mine) {
       navigate(`/app/inspections/${item.active_draft.id}`);
@@ -299,7 +315,12 @@ export function SupervisorTodayPage() {
   const items = rosterData?.items || [];
   const totals = rosterData?.totals || {};
   const openDraft = myPropsData?.open_draft || null;
-  const pinnedCorrections = items.filter((i) => i.open_issue || i.status === "REQUIRES_CORRECTION");
+  const openCorrectionItemsCount = items.filter((i) =>
+    isPastDate ? i.status === "REQUIRES_CORRECTION" : (i.status === "REQUIRES_CORRECTION" || Boolean(i.open_issue)),
+  ).length;
+  const fixKpiCount = isPastDate
+    ? (totals.requires_correction ?? 0)
+    : Math.max(totals.requires_correction ?? 0, openCorrectionItemsCount);
 
   const roomTypeOptions = Array.from(
     new Map(
@@ -322,7 +343,9 @@ export function SupervisorTodayPage() {
       if (!hay.includes(q)) return false;
     }
     if (filter === "PENDING") return item.status === "PENDING";
-    if (filter === "CORRECTION") return item.status === "REQUIRES_CORRECTION" || Boolean(item.open_issue);
+    if (filter === "CORRECTION") {
+      return isPastDate ? item.status === "REQUIRES_CORRECTION" : (item.status === "REQUIRES_CORRECTION" || Boolean(item.open_issue));
+    }
     if (filter === "APPROVED") return item.status === "APPROVED";
     return true;
   });
@@ -413,9 +436,6 @@ export function SupervisorTodayPage() {
     }
   };
 
-  const currentProp = myProps.find((p) => p.id === propertyId) || propData?.property;
-  const maxPdfDate = rosterData?.work_date || currentProp?.local_date || todayIsoDate(currentProp?.timezone);
-  const effectivePdfDate = pdfDate || maxPdfDate;
   const minPdfDate = (() => {
     if (!maxPdfDate) return "";
     const dt = new Date(`${maxPdfDate}T00:00:00Z`);
@@ -481,7 +501,7 @@ export function SupervisorTodayPage() {
       </div>
 
       <div className="card pdf-report-bar">
-        <span className="pdf-report-title">Daily PDF report</span>
+        <span className="pdf-report-title">Date &amp; Daily PDF</span>
         <div className="pdf-report-controls">
           <input
             type="date"
@@ -490,7 +510,15 @@ export function SupervisorTodayPage() {
             min={minPdfDate}
             max={maxPdfDate}
             value={effectivePdfDate}
-            onChange={(e) => setPdfDate(e.target.value)}
+            onChange={(e) => {
+              const next = e.target.value;
+              if (!next || next === maxPdfDate) {
+                setSelectedDate("");
+                return;
+              }
+              if (maxPdfDate && next > maxPdfDate) return;
+              setSelectedDate(next);
+            }}
           />
           <button
             type="button"
@@ -504,9 +532,24 @@ export function SupervisorTodayPage() {
         </div>
       </div>
 
+      {isPastDate && (
+        <div className="banner banner-info row-between" style={{ gap: "0.5rem" }}>
+          <span className="small">
+            Viewing past date (<strong>{fmtDate(effectivePdfDate)}</strong>) — read-only.
+          </span>
+          <button
+            type="button"
+            className="btn btn-sm"
+            onClick={() => setSelectedDate("")}
+          >
+            Back to today
+          </button>
+        </div>
+      )}
+
       <ErrorBanner message={error} />
 
-      {openDraft && (
+      {!isPastDate && openDraft && (
         <div className="banner banner-info row-between" style={{ gap: "0.5rem" }}>
           <span className="small">
             Open draft: <strong>Room {openDraft.room_number}</strong>
@@ -550,7 +593,7 @@ export function SupervisorTodayPage() {
           style={{ padding: "0.55rem", borderColor: filter === "CORRECTION" ? "var(--danger)" : undefined }}
           onClick={() => setFilter((f) => (f === "CORRECTION" ? "ALL" : "CORRECTION"))}
         >
-          <span className="kpi-num" style={{ fontSize: "1.25rem" }}>{totals.requires_correction ?? 0}</span>
+          <span className="kpi-num" style={{ fontSize: "1.25rem" }}>{fixKpiCount}</span>
           <span className="kpi-label">Fix</span>
         </div>
         <div
@@ -570,23 +613,6 @@ export function SupervisorTodayPage() {
           <span className="kpi-label">Excluded</span>
         </div>
       </div>
-
-      {pinnedCorrections.length > 0 && (
-        <div className="stack">
-          <strong className="small" style={{ color: "var(--danger)" }}>OPEN CORRECTIONS ({pinnedCorrections.length})</strong>
-          {pinnedCorrections.map((item) => (
-            <div key={`pin-${item.id}`} className="room-card" style={{ borderColor: "#f87171", background: "#fff5f5" }}>
-              <div>
-                <div className="room-num">Room {item.room_number}</div>
-                <div className="small muted">{item.room_type_label} · Requires reinspection</div>
-              </div>
-              <button type="button" className="btn btn-danger btn-sm" onClick={() => startOrResume(item)}>
-                {item.active_draft?.is_mine ? "Resume" : "Reinspect"}
-              </button>
-            </div>
-          ))}
-        </div>
-      )}
 
       <div className="row" style={{ flexWrap: "wrap", gap: "0.55rem" }}>
         <input
@@ -621,8 +647,10 @@ export function SupervisorTodayPage() {
           <button
             type="button"
             className="btn btn-sm"
+            disabled={isPastDate}
             style={{ minHeight: 40, whiteSpace: "nowrap" }}
             onClick={() => {
+              if (isPastDate) return;
               setBulkSelected([]);
               setBulkSubSelected({});
               setBulkExpanded({});
@@ -644,7 +672,9 @@ export function SupervisorTodayPage() {
             return {
               hasDraft: draftRooms.length > 0,
               draftNames: Array.from(new Set(draftRooms.map((r) => r.active_draft!.supervisor_name))),
-              fixCount: list.filter((r) => r.status === "REQUIRES_CORRECTION" || Boolean(r.open_issue)).length,
+              fixCount: list.filter((r) =>
+                isPastDate ? r.status === "REQUIRES_CORRECTION" : (r.status === "REQUIRES_CORRECTION" || Boolean(r.open_issue)),
+              ).length,
               pendingCount: list.filter((r) => r.status === "PENDING").length,
               doneCount: list.filter((r) => r.status === "APPROVED").length,
             };
@@ -721,7 +751,7 @@ export function SupervisorTodayPage() {
                             ) : (
                               <StatusBadge status={item.status} />
                             )}
-                            {item.open_issue && item.status === "PENDING" && (
+                            {!isPastDate && item.open_issue && item.status === "PENDING" && (
                               <span className="badge badge-danger">Open issue</span>
                             )}
                             {(item.excluded_sub_rooms || []).length > 0 && (
@@ -766,12 +796,12 @@ export function SupervisorTodayPage() {
                               type="button"
                               className="btn btn-primary btn-sm"
                               style={{ whiteSpace: "nowrap" }}
-                              disabled={Boolean(item.active_draft && !item.active_draft.is_mine)}
+                              disabled={isPastDate || Boolean(item.active_draft && !item.active_draft.is_mine)}
                               onClick={() => startOrResume(item)}
                             >
                               {item.active_draft?.is_mine
                                 ? "Resume draft"
-                                : item.open_issue
+                                : (isPastDate ? item.status === "REQUIRES_CORRECTION" : (item.open_issue || item.status === "REQUIRES_CORRECTION"))
                                   ? "Reinspect"
                                   : item.status === "APPROVED"
                                     ? "Re-check"
@@ -783,12 +813,14 @@ export function SupervisorTodayPage() {
                               type="button"
                               className="btn btn-danger btn-sm"
                               style={{ whiteSpace: "nowrap" }}
-                              onClick={() =>
+                              disabled={isPastDate}
+                              onClick={() => {
+                                if (isPastDate) return;
                                 setDiscardTarget({
                                   id: item.active_draft!.id,
                                   label: `Room ${item.room_number}`,
-                                })
-                              }
+                                });
+                              }}
                             >
                               Discard
                             </button>
@@ -798,8 +830,9 @@ export function SupervisorTodayPage() {
                               type="button"
                               className="btn btn-sm"
                               style={{ whiteSpace: "nowrap" }}
-                              disabled={restoreMut.isPending}
+                              disabled={isPastDate || restoreMut.isPending}
                               onClick={() => {
+                                if (isPastDate) return;
                                 const exSubs = item.excluded_sub_rooms || [];
                                 setRestoreTarget(item);
                                 setRestoreSelected(exSubs.map((e) => e.sub_room));
@@ -813,7 +846,9 @@ export function SupervisorTodayPage() {
                               type="button"
                               className="btn btn-sm"
                               style={{ whiteSpace: "nowrap" }}
+                              disabled={isPastDate}
                               onClick={() => {
+                                if (isPastDate) return;
                                 setExcludeTarget(item);
                                 setExcludeScope("ALL");
                                 setExcludeReason("");

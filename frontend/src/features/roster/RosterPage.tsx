@@ -81,6 +81,9 @@ export function RosterPage() {
 
   const allItems = rosterData?.items || [];
   const totals = rosterData?.totals || {};
+  const activeProp = props.find((p) => p.id === propertyId);
+  const effectiveDate = workDate || rosterData?.work_date || activeProp?.local_date || "";
+  const isPastDate = Boolean(effectiveDate && activeProp?.local_date && effectiveDate < activeProp.local_date);
   const roomTypeOptions = Array.from(
     new Map(allItems.map((i) => [i.room_type_code, i.room_type_label])).entries(),
   ).sort((a, b) => a[1].localeCompare(b[1]));
@@ -259,7 +262,9 @@ export function RosterPage() {
                         <button
                           type="button"
                           className="btn btn-sm"
+                          disabled={isPastDate}
                           onClick={() => {
+                            if (isPastDate) return;
                             const exSubs = item.excluded_sub_rooms || [];
                             setRestoreTarget(item);
                             setRestoreSelected(exSubs.map((e) => e.sub_room));

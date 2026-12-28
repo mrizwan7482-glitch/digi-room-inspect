@@ -55,6 +55,7 @@ from app.schemas import (
 from app.services.audit import record_audit
 from app.services.checklist import (
     ALLOWED_VIEW_CODES,
+    _group_area_view,
     expand_checklist,
     get_active_checklist_version,
 )
@@ -249,10 +250,13 @@ def _build_checklist_context(
     parent_id = requested_parent_id
     if parent_id is None:
         open_issue = db.scalar(
-            select(Issue).where(
+            select(Issue)
+            .join(Inspection, Inspection.id == Issue.latest_failed_visit)
+            .where(
                 Issue.property_id == prop.id,
                 Issue.room_id == room.id,
                 Issue.resolved_at.is_(None),
+                Inspection.work_date == roster.work_date,
             )
         )
         if open_issue is not None:
@@ -309,6 +313,9 @@ def _build_checklist_context(
             expanded["items"] = filtered_items
             needed_slots: set[str] = set()
             for it in filtered_items:
+                group_view = _group_area_view(str(it.get("group", "")))
+                if group_view:
+                    needed_slots.add(group_view)
                 k = it["item_key"]
                 if k.startswith("bed."):
                     needed_slots.add("BEDROOM")
