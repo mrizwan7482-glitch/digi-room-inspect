@@ -203,10 +203,12 @@ describe("UI primitives", () => {
     expect(repSelect2.value).toBe("prop-2");
   });
 
-  it("blocks submit confirmation popup until required photos for passed areas are uploaded", async () => {
+  it("requires both required area and failed item photos before submit popup, then scrolls to top with navigation on submit", async () => {
     window.HTMLElement.prototype.scrollIntoView = vi.fn();
+    const scrollToSpy = vi.fn();
+    window.scrollTo = scrollToSpy;
 
-    const makeInspection = (photos: unknown[]) => ({
+    const makeInspection = (photos: unknown[], state: "DRAFT" | "SUBMITTED" = "DRAFT") => ({
       inspection: {
         id: "insp-deluxe-1",
         reference: "REF-101",
@@ -217,12 +219,12 @@ describe("UI primitives", () => {
         property_name: "Home2 Apartments",
         room_number: "101",
         work_date: "2026-12-28",
-        state: "DRAFT",
-        outcome: null,
+        state,
+        outcome: state === "SUBMITTED" ? "REQUIRES_CORRECTION" : null,
         remarks: null,
         supervisor_name: "Sam",
         started_at: "2026-12-28T10:00:00Z",
-        submitted_at: null,
+        submitted_at: state === "SUBMITTED" ? "2026-12-28T10:10:00Z" : null,
         version: 1,
         room_snapshot: {
           number: "101",
@@ -244,11 +246,13 @@ describe("UI primitives", () => {
           items: [
             { item_key: "bed.1.condition", group: "Room", area_index: 1, label: "Bed & furniture clean", optional: false, order: 1 },
             { item_key: "bath.1.condition", group: "Bathroom", area_index: 1, label: "Toilet & shower clean", optional: false, order: 2 },
+            { item_key: "towels.linen", group: "Towels & linen", area_index: 1, label: "Towels clean", optional: false, order: 3 },
           ],
         },
         answers: [
           { item_key: "bed.1.condition", result: "PASS", note: null },
           { item_key: "bath.1.condition", result: "FAIL", note: "Broken towel rail" },
+          { item_key: "towels.linen", result: "PASS", note: null },
         ],
         photos,
         annotations: [],
@@ -257,12 +261,21 @@ describe("UI primitives", () => {
     });
 
     let currentPhotos: unknown[] = [];
+    let currentState: "DRAFT" | "SUBMITTED" = "DRAFT";
+    let assignedProperties = [{ id: "prop-1", code: "H2A", name: "Home2 Apartments" }];
     vi.stubGlobal(
       "fetch",
       vi.fn(async (input: RequestInfo | URL) => {
         const url = String(input);
+        if (url === "/api/v1/properties") {
+          return makeJsonResponse({ items: assignedProperties });
+        }
         if (url === "/api/v1/inspections/insp-deluxe-1") {
-          return makeJsonResponse(makeInspection(currentPhotos));
+          return makeJsonResponse(makeInspection(currentPhotos, currentState));
+        }
+        if (url === "/api/v1/inspections/insp-deluxe-1/submit") {
+          currentState = "SUBMITTED";
+          return makeJsonResponse({ id: "insp-deluxe-1", outcome: "REQUIRES_CORRECTION" });
         }
         throw new Error(`Unexpected fetch: ${url}`);
       }),
@@ -280,14 +293,17 @@ describe("UI primitives", () => {
     );
 
     const submitBtn = await screen.findByRole("button", { name: /Submit \(With corrections\)/i });
+    expect(screen.getByText("Photo required")).toBeInTheDocument();
+    expect(screen.queryByText("Optional")).not.toBeInTheDocument();
     fireEvent.click(submitBtn);
 
     expect(screen.queryByText("Submit inspection?")).not.toBeInTheDocument();
-    expect(screen.getByText(/Please upload the required photo\(s\) for all 1 passed area\(s\) before submitting\./i)).toBeInTheDocument();
+    expect(screen.getByText(/Please upload all required area and failed item photo\(s\) \(2 remaining\) before submitting\./i)).toBeInTheDocument();
     expect(screen.getByText("Upload required photo for this area")).toBeInTheDocument();
+    expect(screen.getByText("Upload required photo for this failed item")).toBeInTheDocument();
     view1.unmount();
 
-    // Once the passed Room area has its photo uploaded, the confirmation popup opens
+    // Only Room (BEDROOM) uploaded — failed Bathroom photo is STILL required
     currentPhotos = [
       {
         id: "photo-bed-1",
@@ -302,7 +318,7 @@ describe("UI primitives", () => {
       },
     ];
     const qc2 = new QueryClient({ defaultOptions: { queries: { retry: false } } });
-    render(
+    const view2 = render(
       <QueryClientProvider client={qc2}>
         <MemoryRouter initialEntries={["/app/inspections/insp-deluxe-1"]}>
           <Routes>
@@ -314,7 +330,64 @@ describe("UI primitives", () => {
 
     const submitBtn2 = await screen.findByRole("button", { name: /Submit \(With corrections\)/i });
     fireEvent.click(submitBtn2);
+    expect(screen.queryByText("Submit inspection?")).not.toBeInTheDocument();
+    expect(screen.getByText(/Please upload all required area and failed item photo\(s\) \(1 remaining\) before submitting\./i)).toBeInTheDocument();
+    view2.unmount();
 
+    // Once both BEDROOM and BATHROOM photos are uploaded, confirmation popup opens and submitting transitions to top with navigation buttons
+    currentPhotos = [
+      ...currentPhotos,
+      {
+        id: "photo-bath-1",
+        capture_id: "cap-2",
+        view_code: "BATHROOM",
+        width: 800,
+        height: 600,
+        state: "READY",
+        received_at: "2026-12-28T10:06:00Z",
+        url: "/photos/2.jpg",
+        thumb_url: "/photos/2_thumb.jpg",
+      },
+    ];
+    const qc3 = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    render(
+      <QueryClientProvider client={qc3}>
+        <MemoryRouter initialEntries={["/app/inspections/insp-deluxe-1"]}>
+          <Routes>
+            <Route path="/app/inspections/:inspectionId" element={<InspectionVisitPage />} />
+          </Routes>
+        </MemoryRouter>
+      </QueryClientProvider>,
+    );
+
+    const submitBtn3 = await screen.findByRole("button", { name: /Submit \(With corrections\)/i });
+    fireEvent.click(submitBtn3);
     expect(screen.getByText("Submit inspection?")).toBeInTheDocument();
+
+    const confirmBtns = screen.getAllByRole("button", { name: /Submit \(With corrections\)/i });
+    fireEvent.click(confirmBtns[confirmBtns.length - 1]);
+
+    expect(await screen.findByText(/Inspection submitted successfully!/i)).toBeInTheDocument();
+    expect(scrollToSpy).toHaveBeenCalledWith({ top: 0, behavior: "smooth" });
+    expect(screen.queryByRole("link", { name: /← Back/i })).not.toBeInTheDocument();
+    expect(screen.getByRole("link", { name: /Inspect next room/i })).toHaveAttribute("href", "/app/properties/prop-1");
+    expect(screen.queryByRole("link", { name: /Home/i })).not.toBeInTheDocument();
+
+    // When supervisor has multiple assigned properties, Home button is shown too
+    assignedProperties = [
+      { id: "prop-1", code: "H2A", name: "Home2 Apartments" },
+      { id: "prop-2", code: "H2R", name: "Home2 Residency" },
+    ];
+    const qc4 = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    render(
+      <QueryClientProvider client={qc4}>
+        <MemoryRouter initialEntries={["/app/inspections/insp-deluxe-1"]}>
+          <Routes>
+            <Route path="/app/inspections/:inspectionId" element={<InspectionVisitPage />} />
+          </Routes>
+        </MemoryRouter>
+      </QueryClientProvider>,
+    );
+    expect(await screen.findByRole("link", { name: /Home/i })).toHaveAttribute("href", "/app");
   });
 });

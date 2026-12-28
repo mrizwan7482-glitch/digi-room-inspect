@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { Link, useNavigate, useParams } from "react-router-dom";
-import { Camera, CheckCircle2, RotateCcw, Trash2, X } from "lucide-react";
+import { Link, useLocation, useNavigate, useParams } from "react-router-dom";
+import { ArrowRight, Camera, CheckCircle2, Home, RotateCcw, Trash2, X } from "lucide-react";
 import { apiFetch, apiJson, ApiError } from "../../lib/api";
 import { imageFileToJpegBlob } from "../../lib/camera";
 import { ConfirmModal, ErrorBanner, fmtDate, fmtLocalTime, fmtTimeOnly, LoadingState, StatusBadge } from "../../components/Ui";
@@ -100,9 +100,11 @@ function getItemInlinePhotos(
 
 export function InspectionVisitPage() {
   const { inspectionId = "", propertyId = "", rosterId = "" } = useParams();
+  const location = useLocation();
   const navigate = useNavigate();
   const qc = useQueryClient();
   const isPreview = !inspectionId && Boolean(propertyId && rosterId);
+  const [justSubmittedId, setJustSubmittedId] = useState<string | null>(null);
 
   const { data, isLoading, error: loadErr } = useQuery({
     queryKey: isPreview ? ["inspection-preview", propertyId, rosterId] : ["inspection", inspectionId],
@@ -118,18 +120,22 @@ export function InspectionVisitPage() {
   if (!data) return null;
 
   if (data.inspection.state !== "DRAFT") {
-    return <InspectionDetailView inspection={data.inspection} adminView={false} />;
+    const navState = location.state as { justSubmitted?: boolean } | null;
+    const justSubmitted = Boolean(navState?.justSubmitted || justSubmittedId === data.inspection.id);
+    return <InspectionDetailView inspection={data.inspection} adminView={false} justSubmitted={justSubmitted} />;
   }
 
   return (
     <DraftEditor
       initial={data.inspection}
       onSubmitted={(submittedId) => {
+        setJustSubmittedId(submittedId);
+        window.scrollTo({ top: 0, behavior: "smooth" });
         qc.invalidateQueries({ queryKey: ["roster", data.inspection.property_id] });
         qc.invalidateQueries({ queryKey: ["my-properties"] });
         qc.invalidateQueries({ queryKey: ["inspection", submittedId] });
         if (isPreview) {
-          navigate(`/app/inspections/${submittedId}`, { replace: true });
+          navigate(`/app/inspections/${submittedId}`, { replace: true, state: { justSubmitted: true } });
         }
       }}
       onDiscarded={() => {
@@ -153,17 +159,34 @@ export function InspectionDetailPage({ adminView = false }: { adminView?: boolea
   return <InspectionDetailView inspection={data.inspection} adminView={adminView} />;
 }
 
-function InspectionDetailView({ inspection, adminView }: { inspection: InspectionDetail; adminView: boolean }) {
+function InspectionDetailView({
+  inspection,
+  adminView,
+  justSubmitted = false,
+}: {
+  inspection: InspectionDetail;
+  adminView: boolean;
+  justSubmitted?: boolean;
+}) {
   const ansMap = new Map(inspection.answers.map((a) => [a.item_key, a]));
+  const { data: myProps } = useQuery({
+    queryKey: ["my-properties"],
+    enabled: !adminView,
+    queryFn: () => apiFetch<{ items: { id: string }[] }>("/properties"),
+  });
+  const hasMultipleProperties = (myProps?.items?.length ?? 0) > 1;
+
+  useEffect(() => {
+    if (justSubmitted) {
+      window.scrollTo({ top: 0, behavior: "smooth" });
+    }
+  }, [justSubmitted]);
 
   return (
-    <div className="stack">
+    <div className="stack" style={!adminView ? { paddingBottom: "4.75rem" } : undefined}>
       <div className="row-between">
         <div>
-          <Link to={adminView ? "/admin/roster" : `/app/properties/${inspection.property_id}`} className="small">
-            ← Back
-          </Link>
-          <h1 style={{ margin: "0.2rem 0 0", fontSize: "1.3rem" }}>
+          <h1 style={{ margin: 0, fontSize: "1.3rem" }}>
             {inspection.property_name} · Room {inspection.room_snapshot.number}
           </h1>
           <div className="small muted">
@@ -174,9 +197,24 @@ function InspectionDetailView({ inspection, adminView }: { inspection: Inspectio
       </div>
 
       {inspection.state === "SUBMITTED" && (
-        <div className="banner banner-ok row">
+        <div className="banner banner-ok row" role="status">
           <CheckCircle2 size={18} />
-          <span>Submitted record (read-only). Work date: {fmtDate(inspection.work_date)}.</span>
+          <span>
+            {justSubmitted
+              ? `Inspection submitted successfully! Saved as read-only record for Room ${inspection.room_snapshot.number} (${fmtDate(inspection.work_date)}).`
+              : `Submitted record (read-only). Work date: ${fmtDate(inspection.work_date)}.`}
+          </span>
+        </div>
+      )}
+
+      {adminView && (
+        <div className="row" style={{ gap: "0.5rem", flexWrap: "wrap" }}>
+          <Link to="/admin/roster" className="btn btn-primary btn-sm">
+            Back to roster <ArrowRight size={15} />
+          </Link>
+          <Link to="/admin" className="btn btn-sm">
+            <Home size={15} /> Home
+          </Link>
         </div>
       )}
 
@@ -241,6 +279,25 @@ function InspectionDetailView({ inspection, adminView }: { inspection: Inspectio
           );
         })}
       </div>
+
+      {!adminView && (
+        <div className="bottom-bar">
+          <div className="bottom-bar-inner" style={{ alignItems: "center" }}>
+            {hasMultipleProperties && (
+              <Link to="/app" className="btn" style={{ minHeight: 48 }}>
+                <Home size={17} /> Home
+              </Link>
+            )}
+            <Link
+              to={`/app/properties/${inspection.property_id}`}
+              className="btn btn-primary btn-lg"
+              style={{ flex: 1 }}
+            >
+              Inspect next room <ArrowRight size={17} />
+            </Link>
+          </div>
+        </div>
+      )}
     </div>
   );
 }
@@ -325,16 +382,14 @@ function DraftEditor({
       }
       const prevFirstKey = groups.find(([g]) => g === map[areaView])?.[1]?.[0]?.item_key;
       const currFirstKey = groupItems[0]?.item_key;
-      if (
-        currFirstKey &&
-        answers[currFirstKey]?.result === "PASS" &&
-        (!prevFirstKey || answers[prevFirstKey]?.result !== "PASS")
-      ) {
+      const prevHasMapped = prevFirstKey ? (itemPhotoMap[prevFirstKey]?.length || 0) > 0 : false;
+      const currHasMapped = currFirstKey ? (itemPhotoMap[currFirstKey]?.length || 0) > 0 : false;
+      if (prevHasMapped && !currHasMapped) {
         map[areaView] = groupName;
       }
     }
     return map;
-  }, [groups, answers]);
+  }, [groups, itemPhotoMap]);
 
   const ensureDraftId = useCallback(async (): Promise<string> => {
     if (draftIdRef.current) return draftIdRef.current;
@@ -577,24 +632,37 @@ function DraftEditor({
     for (const [groupName, groupItems] of groups) {
       const areaView = getAreaView(groupName);
       const isFirstGroupForView = areaView ? unmappedTargetGroupByView[areaView] === groupName : false;
-      const firstItem = groupItems[0];
-      if (!firstItem || !areaView) continue;
-      const a = answers[firstItem.item_key];
-      if (a?.result === "PASS") {
+      groupItems.forEach((it, idx) => {
+        const a = answers[it.item_key];
+        const isRequiredArea = idx === 0 && areaView !== null;
+        const isFailedItem = a?.result === "FAIL";
+        if (!isRequiredArea && !isFailedItem) return;
         const inlinePhotos = getItemInlinePhotos(
           photos,
           itemPhotoMap,
-          firstItem.item_key,
-          0,
+          it.item_key,
+          idx,
           isFirstGroupForView,
           areaView,
         );
         if (inlinePhotos.length === 0) {
-          localErrors[firstItem.item_key] = "Upload required photo for this area";
           missingPhotoCount += 1;
-          if (!firstInvalidKey) firstInvalidKey = firstItem.item_key;
+          if (!localErrors[it.item_key]) {
+            localErrors[it.item_key] = isFailedItem
+              ? "Upload required photo for this failed item"
+              : "Upload required photo for this area";
+          }
+          if (!firstInvalidKey) firstInvalidKey = it.item_key;
         }
-      }
+      });
+    }
+
+    const missingPolicyReqs = initial.checklist_snapshot.photo_policy.requirements.filter(
+      (req) => !photos.some((p) => req.accepted_views.includes(p.view_code)),
+    );
+    if (missingPolicyReqs.length > 0 && missingPhotoCount === 0) {
+      localErrors.photos = missingPolicyReqs.map((req) => `${req.label} photo required`).join("; ");
+      missingPhotoCount += missingPolicyReqs.length;
     }
 
     if (Object.keys(localErrors).length > 0) {
@@ -604,7 +672,7 @@ function DraftEditor({
           ? `Please select Pass or Fail for all ${unansweredCount} remaining check(s) before submitting.`
           : missingNoteCount > 0
             ? "Please add a failure note for every failed check before submitting."
-            : `Please upload the required photo(s) for all ${missingPhotoCount} passed area(s) before submitting.`,
+            : `Please upload all required area and failed item photo(s) (${missingPhotoCount} remaining) before submitting.`,
       );
       if (firstInvalidKey) {
         document
@@ -734,7 +802,7 @@ function DraftEditor({
 
       {initial.previous_findings.length > 0 && (
         <div className="banner banner-warn stack" style={{ gap: "0.25rem" }}>
-          <strong>Reinspection — only previous correction item(s) shown. Capture required photo(s) if marked Pass:</strong>
+          <strong>Reinspection — only previous correction item(s) shown. Capture required area and any failed item photo(s):</strong>
           {initial.previous_findings.map((pf) => (
             <div key={pf.item_key} className="small">• {pf.group}: {pf.note || pf.label}</div>
           ))}
@@ -893,10 +961,15 @@ function DraftEditor({
                         />
                         <div style={{ display: "flex", flexDirection: "column", alignItems: "center", gap: "0.15rem" }}>
                           <span
-                            className="small muted"
-                            style={{ fontSize: "0.72rem", lineHeight: 1, fontWeight: 600 }}
+                            className="small"
+                            style={{
+                              fontSize: "0.72rem",
+                              lineHeight: 1,
+                              fontWeight: 600,
+                              color: itemPhotoCount > 0 ? "var(--ok)" : "var(--danger)",
+                            }}
                           >
-                            Optional
+                            {itemPhotoCount > 0 ? "✓ Captured" : "Photo required"}
                           </span>
                           <button
                             type="button"
@@ -905,7 +978,11 @@ function DraftEditor({
                             aria-label="Capture issue photo"
                             disabled={itemPhotoCount >= 3 || photos.length >= 25 || uploading}
                             onClick={() => openCamera(areaView || "OVERVIEW", null, it.item_key)}
-                            style={{ whiteSpace: "nowrap" }}
+                            style={{
+                              whiteSpace: "nowrap",
+                              borderColor: itemPhotoCount > 0 ? "var(--ok)" : undefined,
+                              color: itemPhotoCount > 0 ? "var(--ok)" : undefined,
+                            }}
                           >
                             <Camera size={16} />{" "}
                             {uploading

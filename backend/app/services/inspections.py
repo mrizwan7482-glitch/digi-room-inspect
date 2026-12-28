@@ -26,7 +26,7 @@ from app.models import (
     User,
 )
 from app.services.audit import record_audit
-from app.services.checklist import decide, passed_area_photo_requirements, required_photo_policy, validate_photo_views
+from app.services.checklist import decide, required_photo_policy, validate_photo_views
 
 MAX_NOTE_LENGTH = 500
 MAX_REMARKS_LENGTH = 2000
@@ -233,19 +233,17 @@ def submit_inspection(
         features = (insp.room_snapshot or {}).get("features", {})
         room_type_code = (insp.room_snapshot or {}).get("room_type_code", "")
         snap_reqs = (insp.checklist_snapshot or {}).get("photo_policy", {}).get("requirements")
-        base_reqs = snap_reqs if (insp.parent_id is not None and snap_reqs is not None) else required_photo_policy(features, room_type_code)["requirements"]
-        has_fail = any(r == "FAIL" for r in ordered_results)
-        if has_fail:
-            answer_results = {key: answer_map[key].result for key in expected_map if key in answer_map}
-            effective_reqs = passed_area_photo_requirements(snapshot_items, answer_results, base_reqs)
-        else:
-            effective_reqs = base_reqs
+        base_reqs = (
+            snap_reqs
+            if (insp.parent_id is not None and snap_reqs is not None)
+            else required_photo_policy(features, room_type_code)["requirements"]
+        )
         missing_views = validate_photo_views(
             [p.view_code for p in ready_photos],
             features,
             room_type_code,
             has_fail=False,
-            requirements=effective_reqs,
+            requirements=base_reqs,
         )
         if missing_views:
             fields["photos"] = "; ".join(missing_views)
