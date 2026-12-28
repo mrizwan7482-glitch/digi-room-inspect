@@ -201,7 +201,7 @@ class AnswerPatchItem(StrictModel):
     model_config = ConfigDict(extra="forbid")
     item_key: str = Field(min_length=1, max_length=64)
     result: Literal["PASS", "FAIL", "NA"] | None = None
-    note: str | None = Field(default=None, max_length=500)
+    note: str | None = Field(default=None, max_length=150)
 
 
 class InspectionPatchRequest(StrictModel):

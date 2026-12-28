@@ -26,9 +26,9 @@ from app.models import (
     User,
 )
 from app.services.audit import record_audit
-from app.services.checklist import decide, required_photo_policy, validate_photo_views
+from app.services.checklist import _group_area_view, decide, required_photo_policy, validate_photo_views
 
-MAX_NOTE_LENGTH = 500
+MAX_NOTE_LENGTH = 150
 MAX_REMARKS_LENGTH = 2000
 
 
@@ -227,17 +227,26 @@ def submit_inspection(
     ).all()
     pending_photos = [p for p in photos if p.state == "PENDING"]
     ready_photos = [p for p in photos if p.state == "READY"]
+    features = (insp.room_snapshot or {}).get("features", {})
+    room_type_code = (insp.room_snapshot or {}).get("room_type_code", "")
+    snap_reqs = (insp.checklist_snapshot or {}).get("photo_policy", {}).get("requirements")
+    if insp.parent_id is not None and snap_reqs is not None:
+        present_views = {
+            v
+            for it in snapshot_items
+            if (v := _group_area_view(str(it.get("group", "")))) is not None
+        }
+        base_reqs = [
+            req
+            for req in snap_reqs
+            if any(v in present_views for v in req.get("accepted_views", []))
+        ]
+    else:
+        base_reqs = required_photo_policy(features, room_type_code)["requirements"]
+
     if pending_photos:
         fields["photos"] = "Wait for all photo uploads to finish before submitting"
     else:
-        features = (insp.room_snapshot or {}).get("features", {})
-        room_type_code = (insp.room_snapshot or {}).get("room_type_code", "")
-        snap_reqs = (insp.checklist_snapshot or {}).get("photo_policy", {}).get("requirements")
-        base_reqs = (
-            snap_reqs
-            if (insp.parent_id is not None and snap_reqs is not None)
-            else required_photo_policy(features, room_type_code)["requirements"]
-        )
         missing_views = validate_photo_views(
             [p.view_code for p in ready_photos],
             features,
@@ -257,8 +266,7 @@ def submit_inspection(
         )
 
     try:
-        snap_reqs = (insp.checklist_snapshot or {}).get("photo_policy", {}).get("requirements")
-        min_req = len(snap_reqs) if (insp.parent_id is not None and snap_reqs is not None) else 2
+        min_req = len(base_reqs) if insp.parent_id is not None else 2
         computed_outcome = decide(
             ordered_results,
             len(ready_photos),

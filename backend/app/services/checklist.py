@@ -42,13 +42,13 @@ def decide(answers: list[str], ready_photos: int, *, min_required_photos: int = 
 
 
 def required_photo_policy(features: dict[str, Any], room_type_code: str = "") -> dict[str, Any]:
-    """Return mandatory photo views: Room, Washroom, plus Hall and/or Kitchen when present."""
+    """Return mandatory photo views: Room, Bathroom, plus Hall and/or Kitchen when present."""
     has_kitchen = bool(features.get("kitchen"))
     has_living = bool(features.get("living_area"))
 
     requirements: list[dict[str, Any]] = [
         {"slot": "BEDROOM", "label": "Room", "accepted_views": ["BEDROOM"]},
-        {"slot": "BATHROOM", "label": "Washroom", "accepted_views": ["BATHROOM"]},
+        {"slot": "BATHROOM", "label": "Bathroom", "accepted_views": ["BATHROOM"]},
     ]
     if has_living:
         requirements.append({"slot": "LIVING", "label": "Common hall", "accepted_views": ["LIVING"]})

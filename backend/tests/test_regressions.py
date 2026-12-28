@@ -1426,7 +1426,7 @@ def test_submit_correction_requires_passed_area_photos(db_session: Session, make
     )
     assert missing_photo_sub.status_code == 422
     assert "Room photo required" in missing_photo_sub.json()["fields"]["photos"]
-    assert "Washroom photo required" in missing_photo_sub.json()["fields"]["photos"]
+    assert "Bathroom photo required" in missing_photo_sub.json()["fields"]["photos"]
 
     # Uploading only BEDROOM photo must STILL fail with 422 because failed Bathroom also requires its area photo
     j1 = make_synthetic_jpeg("bed", (40, 90, 130))
@@ -1443,7 +1443,7 @@ def test_submit_correction_requires_passed_area_photos(db_session: Session, make
         json={"version": ver, "outcome": "REQUIRES_CORRECTION"},
     )
     assert still_missing_bath.status_code == 422
-    assert "Washroom photo required" in still_missing_bath.json()["fields"]["photos"]
+    assert "Bathroom photo required" in still_missing_bath.json()["fields"]["photos"]
 
     # Uploading BATHROOM photo too allows REQUIRES_CORRECTION submission
     j2 = make_synthetic_jpeg("bath", (80, 110, 150))
@@ -1461,5 +1461,157 @@ def test_submit_correction_requires_passed_area_photos(db_session: Session, make
     )
     assert ok_sub.status_code == 200, ok_sub.text
     assert ok_sub.json()["outcome"] == "REQUIRES_CORRECTION"
+
+
+def test_yesterday_correction_ends_yesterday_and_starts_fresh_today(db_session: Session, make_client):
+    from app.core.clock import set_clock_override
+
+    set_clock_override(lambda: datetime(2026, 12, 18, 10, 0, 0, tzinfo=UTC))
+    _, _, _, ac, ac_csrf, prop, _, rt_map = _setup_basic_property(db_session, make_client)
+    room_res = ac.post(
+        f"/api/v1/properties/{prop['id']}/rooms",
+        headers={"X-CSRF-Token": ac_csrf},
+        json={"number": "401", "floor": "4", "room_type_id": rt_map["DELUXE"]},
+    )
+    assert room_res.status_code == 201, room_res.text
+
+    c1 = make_client()
+    _, c1_csrf = login_client(c1, "sup1@example.test", "SupPassword123!")
+    day1_roster = {r["room_number"]: r for r in c1.get(f"/api/v1/properties/{prop['id']}/roster").json()["items"]}
+    shift = c1.post(f"/api/v1/properties/{prop['id']}/shifts", headers={"X-CSRF-Token": c1_csrf}).json()["shift"]
+
+    draft = c1.post(
+        f"/api/v1/properties/{prop['id']}/inspections",
+        headers={"X-CSRF-Token": c1_csrf},
+        json={"roster_id": day1_roster["401"]["id"], "shift_id": shift["id"]},
+    ).json()["inspection"]
+    full_item_count = len(draft["checklist_snapshot"]["items"])
+
+    answers = [
+        {
+            "item_key": it["item_key"],
+            "result": "FAIL" if it["item_key"] == "bed.1.condition" else "PASS",
+            "note": "Stained sheet" if it["item_key"] == "bed.1.condition" else None,
+        }
+        for it in draft["checklist_snapshot"]["items"]
+    ]
+    ver = c1.patch(
+        f"/api/v1/inspections/{draft['id']}",
+        headers={"X-CSRF-Token": c1_csrf},
+        json={"version": draft["version"], "answers": answers},
+    ).json()["version"]
+    for idx, view in enumerate(["BEDROOM", "BATHROOM"]):
+        jpg = make_synthetic_jpeg(view, (50 + idx * 40, 90, 140))
+        ver = c1.post(
+            f"/api/v1/inspections/{draft['id']}/photos",
+            headers={"X-CSRF-Token": c1_csrf},
+            files={"file": (f"{view}.jpg", jpg, "image/jpeg")},
+            data={"capture_id": str(uuid.uuid4()), "view_code": view, "version": str(ver)},
+        ).json()["version"]
+
+    sub = c1.post(
+        f"/api/v1/inspections/{draft['id']}/submit",
+        headers={"X-CSRF-Token": c1_csrf, "Idempotency-Key": str(uuid.uuid4())},
+        json={"version": ver, "outcome": "REQUIRES_CORRECTION"},
+    )
+    assert sub.status_code == 200, sub.text
+
+    # Same day (2026-12-18): shows REQUIRES_CORRECTION + open_issue, and preview opens reinspection
+    same_day_roster = {r["room_number"]: r for r in c1.get(f"/api/v1/properties/{prop['id']}/roster").json()["items"]}
+    assert same_day_roster["401"]["status"] == "REQUIRES_CORRECTION"
+    assert same_day_roster["401"]["open_issue"] is not None
+    same_day_preview = c1.get(f"/api/v1/properties/{prop['id']}/roster/{same_day_roster['401']['id']}/preview").json()["inspection"]
+    assert same_day_preview["parent_id"] == draft["id"]
+    assert len(same_day_preview["checklist_snapshot"]["items"]) == 1
+
+    # Next day (2026-12-19): yesterday's correction ends in yesterday; room 401 is a fresh PENDING room
+    set_clock_override(lambda: datetime(2026, 12, 19, 10, 0, 0, tzinfo=UTC))
+    day2_resp = c1.get(f"/api/v1/properties/{prop['id']}/roster").json()
+    day2_roster = {r["room_number"]: r for r in day2_resp["items"]}
+    assert day2_resp["totals"]["requires_correction"] == 0
+    assert day2_roster["401"]["status"] == "PENDING"
+    assert day2_roster["401"]["open_issue"] is None
+    assert day2_roster["401"]["latest_inspection"] is None
+
+    day2_preview = c1.get(f"/api/v1/properties/{prop['id']}/roster/{day2_roster['401']['id']}/preview").json()["inspection"]
+    assert day2_preview["parent_id"] is None
+    assert day2_preview["previous_findings"] == []
+    assert len(day2_preview["checklist_snapshot"]["items"]) == full_item_count
+
+    # Viewing yesterday's date (2026-12-18) still shows yesterday's correction
+    past_roster = {r["room_number"]: r for r in c1.get(f"/api/v1/properties/{prop['id']}/roster?date=2026-12-18").json()["items"]}
+    assert past_roster["401"]["status"] == "REQUIRES_CORRECTION"
+    assert past_roster["401"]["open_issue"] is not None
+
+
+def test_room_exclusion_is_scoped_to_that_day_only(db_session: Session, make_client):
+    from app.core.clock import set_clock_override
+
+    set_clock_override(lambda: datetime(2026, 12, 18, 10, 0, 0, tzinfo=UTC))
+    _, _, _, ac, ac_csrf, prop, _, rt_map = _setup_basic_property(db_session, make_client)
+    flat = ac.post(
+        f"/api/v1/properties/{prop['id']}/rooms",
+        headers={"X-CSRF-Token": ac_csrf},
+        json={
+            "number": "501",
+            "floor": "5",
+            "room_type_id": rt_map["BHK2"],
+            "include_today": True,
+            "features": {
+                "bedrooms": 2,
+                "bathrooms": 2,
+                "living_area": True,
+                "kitchen": True,
+                "balcony": False,
+                "sub_rooms": ["501A", "501B"],
+            },
+        },
+    )
+    assert flat.status_code == 201, flat.text
+
+    c1 = make_client()
+    _, c1_csrf = login_client(c1, "sup1@example.test", "SupPassword123!")
+    day1 = {r["room_number"]: r for r in c1.get(f"/api/v1/properties/{prop['id']}/roster").json()["items"]}
+
+    # Day 1: exclude room 001 fully and sub-room 501A on room 501
+    ex_full = c1.patch(
+        f"/api/v1/properties/{prop['id']}/roster/{day1['001']['id']}",
+        headers={"X-CSRF-Token": c1_csrf},
+        json={"excluded": True, "exclusion_reason": "Guest occupied"},
+    )
+    assert ex_full.status_code == 200 and ex_full.json()["excluded"] is True
+
+    ex_sub = c1.patch(
+        f"/api/v1/properties/{prop['id']}/roster/{day1['501']['id']}",
+        headers={"X-CSRF-Token": c1_csrf},
+        json={"exclude_sub_rooms": ["501A"], "exclusion_reason": "VIP stay"},
+    )
+    assert ex_sub.status_code == 200
+
+    # Day 2 (2026-12-19): exclusions from Day 1 do NOT carry over; both rooms start fresh
+    set_clock_override(lambda: datetime(2026, 12, 19, 10, 0, 0, tzinfo=UTC))
+    day2_resp = c1.get(f"/api/v1/properties/{prop['id']}/roster").json()
+    day2 = {r["room_number"]: r for r in day2_resp["items"]}
+    assert day2_resp["totals"]["excluded"] == 0
+    assert day2["001"]["excluded"] is False
+    assert day2["001"]["status"] == "PENDING"
+    assert day2["001"]["exclusion_reason"] is None
+    assert day2["501"]["excluded"] is False
+    assert day2["501"]["excluded_sub_rooms"] == []
+    assert day2["501"]["access_note"] is None
+
+    # Day 1 remains excluded when viewed historically, and cannot be mutated on Day 2
+    past_day1 = {r["room_number"]: r for r in c1.get(f"/api/v1/properties/{prop['id']}/roster?date=2026-12-18").json()["items"]}
+    assert past_day1["001"]["excluded"] is True
+    assert [e["sub_room"] for e in past_day1["501"]["excluded_sub_rooms"]] == ["501A"]
+    mutate_past = c1.patch(
+        f"/api/v1/properties/{prop['id']}/roster/{day1['001']['id']}",
+        headers={"X-CSRF-Token": c1_csrf},
+        json={"excluded": False},
+    )
+    assert mutate_past.status_code == 409
+    assert mutate_past.json()["code"] == "PAST_ROSTER_READONLY"
+
+
 
 

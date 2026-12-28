@@ -170,10 +170,13 @@ def get_roster(
     open_issues_by_room: dict[uuid.UUID, Issue] = {}
     if room_ids:
         for iss in db.scalars(
-            select(Issue).where(
+            select(Issue)
+            .join(Inspection, Inspection.id == Issue.latest_failed_visit)
+            .where(
                 Issue.property_id == prop.id,
                 Issue.room_id.in_(room_ids),
                 Issue.resolved_at.is_(None),
+                Inspection.work_date == target_date,
             )
         ).all():
             open_issues_by_room[iss.room_id] = iss
@@ -260,6 +263,20 @@ def update_roster(
         raise AppError("NOT_FOUND", "Roster entry not found.", status.HTTP_404_NOT_FOUND)
 
     now = now_utc()
+    today = local_date_for(now, prop.timezone)
+    if (
+        row.work_date < today
+        and (
+            payload.exclude_sub_rooms
+            or payload.restore_sub_rooms
+            or payload.excluded is not None
+        )
+    ):
+        raise AppError(
+            "PAST_ROSTER_READONLY",
+            "Past day exclusions cannot be modified.",
+            status.HTTP_409_CONFLICT,
+        )
 
     if payload.exclude_sub_rooms:
         reason = (payload.exclusion_reason or "").strip()
@@ -492,10 +509,11 @@ def bulk_exclude_roster(
     )
 
     now = now_utc()
+    today = local_date_for(now, prop.timezone)
     excluded_ids: list[str] = []
     skipped_count = 0
     for row in rows:
-        if row.excluded_at is not None or row.id in blocked_roster_ids:
+        if row.work_date < today or row.excluded_at is not None or row.id in blocked_roster_ids:
             skipped_count += 1
             continue
         subs = sub_map.get(row.id, [])

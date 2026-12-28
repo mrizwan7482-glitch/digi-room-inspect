@@ -220,7 +220,25 @@ tr:last-child td { border-bottom: none; }
   position: sticky; top: 52px; z-index: 30;
   background: var(--surface); border-bottom: 2px solid var(--border);
   padding: 0.6rem 0.85rem; margin: -0.85rem -0.85rem 0.85rem;
-  display: flex; align-items: center; justify-content: space-between; gap: 0.5rem;
+  display: flex; align-items: center; justify-content: space-between; gap: 0.75rem;
+}
+.sticky-room-info { min-width: 0; }
+.sticky-room-actions {
+  display: flex; align-items: center; justify-content: flex-end; gap: 0.5rem; flex-shrink: 0;
+}
+.sticky-room-btns { display: flex; align-items: center; gap: 0.45rem; flex-shrink: 0; }
+@media (max-width: 600px) {
+  .sticky-room-bar {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 0.45rem;
+    padding: 0.55rem 0.85rem;
+  }
+  .sticky-room-actions {
+    width: 100%;
+    justify-content: space-between;
+  }
+  .sticky-room-btns { margin-left: auto; }
 }
 .check-item {
   border: 1px solid var(--border); border-radius: var(--radius-sm); padding: 0.75rem;
