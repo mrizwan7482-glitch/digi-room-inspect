@@ -57,6 +57,7 @@ export function ReportsPage() {
   const qc = useQueryClient();
   const [propertyId, setPropertyId] = useState(() => readSessionPref("reports_property_id"));
   const [workDate, setWorkDate] = useState("");
+  const [filterDate, setFilterDate] = useState("");
   const [resendReason, setResendReason] = useState("");
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
@@ -93,9 +94,14 @@ export function ReportsPage() {
   });
 
   const { data: listData, isLoading } = useQuery({
-    queryKey: ["reports", activePropId],
+    queryKey: ["reports", activePropId, filterDate],
     enabled: Boolean(activePropId) && !reportId,
-    queryFn: () => apiFetch<{ items: ReportRow[] }>(`/properties/${activePropId}/reports`),
+    queryFn: () =>
+      apiFetch<{ items: ReportRow[] }>(
+        filterDate
+          ? `/properties/${activePropId}/reports?work_date=${encodeURIComponent(filterDate)}`
+          : `/properties/${activePropId}/reports`,
+      ),
     refetchInterval: (query) => {
       const items = query.state.data?.items || [];
       const hasPending = items.some(
@@ -154,7 +160,7 @@ export function ReportsPage() {
             {rep && <p>{rep.property_name} · {fmtDate(rep.work_date)}</p>}
           </div>
           {rep && rep.state === "READY" && (
-            <div className="row">
+            <div className="admin-header-controls admin-header-tabs">
               <button type="button" className="btn" onClick={() => { setError(null); setSendTarget(rep); }}>
                 Send to admins
               </button>
@@ -176,11 +182,11 @@ export function ReportsPage() {
               </div>
               {rep.last_error && <ErrorBanner message={rep.last_error} />}
               {rep.kind === "DAILY" && rep.state === "READY" && (
-                <div className="row">
-                  <input className="input" placeholder="Reason for authorized resend..." value={resendReason} onChange={(e) => setResendReason(e.target.value)} style={{ maxWidth: 320 }} />
+                <div className="filter-bar">
+                  <input className="input filter-search" placeholder="Reason for authorized resend..." value={resendReason} onChange={(e) => setResendReason(e.target.value)} />
                   <button
                     type="button"
-                    className="btn"
+                    className="btn filter-select filter-select-full"
                     disabled={resendReason.trim().length < 3}
                     onClick={() => resendMut.mutate({ id: rep.id, reason: resendReason.trim() })}
                   >
@@ -195,20 +201,23 @@ export function ReportsPage() {
               )}
             </div>
 
-            <div className="table-wrap">
-              <table>
+            <div className="table-wrap responsive-table-wrap">
+              <table className="responsive-table">
                 <thead><tr><th>Recipient</th><th>Send #</th><th>Delivery state</th><th>Mode</th><th>Accepted</th><th>Error</th></tr></thead>
                 <tbody>
                   {rep.deliveries.length === 0 ? (
                     <tr><td colSpan={6} className="muted">No email deliveries recorded for this report.</td></tr>
                   ) : rep.deliveries.map((d) => (
                     <tr key={d.id}>
-                      <td>{d.address_snapshot}{d.reason && <div className="small muted">Reason: {d.reason}</div>}</td>
-                      <td>{d.send_no}</td>
-                      <td><StatusBadge status={d.state} /></td>
-                      <td className="small">{d.attachment_mode}</td>
-                      <td className="small">{fmtLocalTime(d.accepted_at)}</td>
-                      <td className="small field-error">{d.last_error || "—"}</td>
+                      <td data-label="Recipient" className="responsive-cell-primary">
+                        <span>{d.address_snapshot}</span>
+                        {d.reason && <div className="small muted">Reason: {d.reason}</div>}
+                      </td>
+                      <td data-label="Send #">{d.send_no}</td>
+                      <td data-label="Delivery state"><StatusBadge status={d.state} /></td>
+                      <td data-label="Mode" className="small">{d.attachment_mode}</td>
+                      <td data-label="Accepted" className="small">{fmtLocalTime(d.accepted_at)}</td>
+                      <td data-label="Error" className="small field-error">{d.last_error || "—"}</td>
                     </tr>
                   ))}
                 </tbody>
@@ -234,50 +243,106 @@ export function ReportsPage() {
 
   return (
     <div className="stack">
-      <div className="page-header">
+      <div className="page-header" style={{ marginBottom: 0 }}>
         <div>
           <h1>Daily reports</h1>
           <p>Download daily PDFs, check generation state separately from email delivery.</p>
         </div>
-        <div className="row">
-          <select
-            className="select"
-            value={activePropId}
-            onChange={(e) => {
-              const nextId = e.target.value;
-              setPropertyId(nextId);
-              writeSessionPref("reports_property_id", nextId);
-            }}
-            style={{ width: "auto" }}
-          >
-            {(propsData?.items || []).map((p) => (
-              <option key={p.id} value={p.id}>{p.name}</option>
-            ))}
-          </select>
-          <input type="date" className="input" aria-label="Work date" value={effectiveWorkDate} onChange={(e) => setWorkDate(e.target.value)} style={{ width: "auto" }} />
-          <button type="button" className="btn btn-primary" disabled={!activePropId || generateMut.isPending} onClick={() => generateMut.mutate()}>
+        <select
+          className="select reports-prop-select"
+          aria-label="Property"
+          value={activePropId}
+          onChange={(e) => {
+            const nextId = e.target.value;
+            setPropertyId(nextId);
+            writeSessionPref("reports_property_id", nextId);
+          }}
+        >
+          {(propsData?.items || []).map((p) => (
+            <option key={p.id} value={p.id}>{p.name}</option>
+          ))}
+        </select>
+      </div>
+
+      <div className="card reports-toolbar">
+        <div className="reports-tool-group">
+          <label htmlFor="reports-filter-date" className="reports-tool-label">
+            Filter list by date
+          </label>
+          <div className={`reports-tool-controls ${filterDate ? "" : "reports-tool-controls-single"}`}>
+            <input
+              id="reports-filter-date"
+              type="date"
+              className="input"
+              aria-label="Filter reports by date"
+              max={activeProp?.local_date || todayIsoDate(activeProp?.timezone)}
+              value={filterDate}
+              onChange={(e) => setFilterDate(e.target.value)}
+            />
+            {filterDate && (
+              <button type="button" className="btn btn-sm" onClick={() => setFilterDate("")}>
+                All dates
+              </button>
+            )}
+          </div>
+        </div>
+
+        <div className="reports-tool-group">
+          <label htmlFor="reports-generate-date" className="reports-tool-label">
             Generate daily PDF
-          </button>
+          </label>
+          <div className="reports-tool-controls reports-tool-controls-even">
+            <input
+              id="reports-generate-date"
+              type="date"
+              className="input"
+              aria-label="Work date"
+              max={activeProp?.local_date || todayIsoDate(activeProp?.timezone)}
+              value={effectiveWorkDate}
+              onChange={(e) => setWorkDate(e.target.value)}
+            />
+            <button
+              type="button"
+              className="btn btn-primary"
+              disabled={!activePropId || generateMut.isPending}
+              onClick={() => generateMut.mutate()}
+              style={{ whiteSpace: "nowrap" }}
+            >
+              {generateMut.isPending ? "Generating..." : "Generate PDF"}
+            </button>
+          </div>
         </div>
       </div>
       <ErrorBanner message={error} />
       {notice && <div className="banner banner-ok">{notice}</div>}
-      {isLoading ? <LoadingState /> : (
-        <div className="table-wrap">
-          <table>
+      {isLoading ? <LoadingState /> : (() => {
+        const dailyReports = (listData?.items || []).filter(
+          (r) => r.kind === "DAILY" && (!filterDate || r.work_date === filterDate),
+        );
+        return (
+        <div className="table-wrap responsive-table-wrap">
+          <table className="responsive-table">
             <thead><tr><th>File</th><th>Date</th><th>PDF state</th><th>Email state</th><th>Generated</th><th>Actions</th></tr></thead>
             <tbody>
-              {(listData?.items || []).filter((r) => r.kind === "DAILY").map((r) => (
+              {dailyReports.length === 0 ? (
+                <tr>
+                  <td colSpan={6} className="muted">
+                    {filterDate
+                      ? `No daily reports found for ${fmtDate(filterDate)}.`
+                      : "No daily reports generated yet."}
+                  </td>
+                </tr>
+              ) : dailyReports.map((r) => (
                 <tr key={r.id}>
-                  <td><strong>{r.filename}</strong></td>
-                  <td>{fmtDate(r.work_date)}</td>
-                  <td><StatusBadge status={r.state} /></td>
-                  <td>
+                  <td data-label="File" className="responsive-cell-primary"><strong>{r.filename}</strong></td>
+                  <td data-label="Date">{fmtDate(r.work_date)}</td>
+                  <td data-label="PDF state"><StatusBadge status={r.state} /></td>
+                  <td data-label="Email state">
                     {r.deliveries.length > 0 ? <StatusBadge status={r.deliveries[0].state} /> : <span className="muted small">—</span>}
                   </td>
-                  <td className="small">{fmtLocalTime(r.generated_at)}</td>
-                  <td>
-                    <div className="row">
+                  <td data-label="Generated" className="small">{fmtLocalTime(r.generated_at)}</td>
+                  <td data-label="Actions" className="responsive-cell-actions">
+                    <div className="responsive-actions">
                       {r.state === "READY" && <a className="btn btn-sm btn-primary" href={`/api/v1/reports/${r.id}/download`}>Download</a>}
                       {r.state === "READY" && (
                         <button type="button" className="btn btn-sm" onClick={() => { setError(null); setNotice(null); setSendTarget(r); }}>
@@ -292,7 +357,8 @@ export function ReportsPage() {
             </tbody>
           </table>
         </div>
-      )}
+        );
+      })()}
 
       {sendTarget && (
         <SendReportModal

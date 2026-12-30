@@ -107,16 +107,29 @@ export function fmtDate(val: string | null | undefined): string {
   }
 }
 
+function format12HourClock(rawH: number, rawM: number): string {
+  const ampm = rawH >= 12 ? "PM" : "AM";
+  const hh = String(rawH % 12 || 12).padStart(2, "0");
+  const min = String(rawM).padStart(2, "0");
+  return `${hh}:${min} ${ampm}`;
+}
+
 export function fmtTimeOnly(iso: string | Date | null | undefined): string {
   if (!iso) return "—";
+  if (typeof iso === "string") {
+    const m = /^(\d{1,2}):(\d{2})(?::\d{2})?$/.exec(iso.trim());
+    if (m) {
+      const h = Number(m[1]);
+      const min = Number(m[2]);
+      if (h >= 0 && h <= 23 && min >= 0 && min <= 59) {
+        return format12HourClock(h, min);
+      }
+    }
+  }
   try {
     const d = iso instanceof Date ? iso : new Date(iso);
     if (Number.isNaN(d.getTime())) return String(iso);
-    const rawH = d.getHours();
-    const ampm = rawH >= 12 ? "PM" : "AM";
-    const hh = String(rawH % 12 || 12).padStart(2, "0");
-    const min = String(d.getMinutes()).padStart(2, "0");
-    return `${hh}:${min} ${ampm}`;
+    return format12HourClock(d.getHours(), d.getMinutes());
   } catch {
     return String(iso);
   }
@@ -199,4 +212,78 @@ export function resolvePropertyId(
     return preferredId;
   }
   return fallbackId;
+}
+
+const HOUR_12_OPTIONS = [12, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11];
+const MINUTE_OPTIONS = Array.from({ length: 60 }, (_, i) => String(i).padStart(2, "0"));
+
+function parse24hTime(value: string): { hour12: number; minute: string; period: "AM" | "PM" } {
+  const m = /^(\d{1,2}):(\d{2})/.exec((value || "").trim());
+  if (!m) return { hour12: 12, minute: "05", period: "AM" };
+  const h24 = Math.min(23, Math.max(0, Number(m[1])));
+  const minNum = Math.min(59, Math.max(0, Number(m[2])));
+  return {
+    hour12: h24 % 12 || 12,
+    minute: String(minNum).padStart(2, "0"),
+    period: h24 >= 12 ? "PM" : "AM",
+  };
+}
+
+function to24hTime(hour12: number, minute: string, period: "AM" | "PM"): string {
+  const h24 = period === "AM" ? (hour12 === 12 ? 0 : hour12) : (hour12 === 12 ? 12 : hour12 + 12);
+  return `${String(h24).padStart(2, "0")}:${minute}`;
+}
+
+/** 12-hour AM/PM time picker backed by a 24-hour "HH:MM" string value. */
+export function Time12Input({
+  id,
+  value,
+  onChange,
+  labelPrefix = "Dispatch time",
+}: {
+  id: string;
+  value: string;
+  onChange: (next24h: string) => void;
+  labelPrefix?: string;
+}) {
+  const { hour12, minute, period } = parse24hTime(value);
+  return (
+    <div className="time12-group">
+      <select
+        id={id}
+        className="select"
+        aria-label={`${labelPrefix} hour`}
+        value={hour12}
+        onChange={(e) => onChange(to24hTime(Number(e.target.value), minute, period))}
+      >
+        {HOUR_12_OPTIONS.map((h) => (
+          <option key={h} value={h}>
+            {String(h).padStart(2, "0")}
+          </option>
+        ))}
+      </select>
+      <span className="time12-sep" aria-hidden="true">:</span>
+      <select
+        className="select"
+        aria-label={`${labelPrefix} minute`}
+        value={minute}
+        onChange={(e) => onChange(to24hTime(hour12, e.target.value, period))}
+      >
+        {MINUTE_OPTIONS.map((min) => (
+          <option key={min} value={min}>
+            {min}
+          </option>
+        ))}
+      </select>
+      <select
+        className="select time12-period"
+        aria-label={`${labelPrefix} AM or PM`}
+        value={period}
+        onChange={(e) => onChange(to24hTime(hour12, minute, e.target.value as "AM" | "PM"))}
+      >
+        <option value="AM">AM</option>
+        <option value="PM">PM</option>
+      </select>
+    </div>
+  );
 }

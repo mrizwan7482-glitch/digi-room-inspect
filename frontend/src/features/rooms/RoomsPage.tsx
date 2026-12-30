@@ -138,7 +138,7 @@ export function RoomsPage() {
           <h1>{propData?.property.name || "Property"} — Rooms</h1>
           <p>Room numbers preserve leading zeros (e.g. 001, A-101, PH2).</p>
         </div>
-        <div className="row" style={{ flexWrap: "wrap" }}>
+        <div className="admin-header-controls">
           <select
             className="select"
             aria-label="Filter by room type"
@@ -147,7 +147,6 @@ export function RoomsPage() {
               setRoomTypeFilter(e.target.value);
               setPage(1);
             }}
-            style={{ width: "auto" }}
           >
             <option value="">All room types</option>
             {roomTypes.map((rt) => (
@@ -163,7 +162,6 @@ export function RoomsPage() {
               setSearch(e.target.value);
               setPage(1);
             }}
-            style={{ width: 200 }}
           />
         </div>
       </div>
@@ -219,13 +217,13 @@ export function RoomsPage() {
             </div>
           )}
         </div>
-        <div className="row">
+        <div className="checkbox-chip-row">
           <label className="row small"><input type="checkbox" checked={form.living_area} onChange={(e) => setForm({ ...form, living_area: e.target.checked })} /> Living area</label>
           <label className="row small"><input type="checkbox" checked={form.kitchen} onChange={(e) => setForm({ ...form, kitchen: e.target.checked })} /> Kitchen</label>
           <label className="row small"><input type="checkbox" checked={form.balcony} onChange={(e) => setForm({ ...form, balcony: e.target.checked })} /> Balcony</label>
           <label className="row small"><input type="checkbox" checked={form.include_today} onChange={(e) => setForm({ ...form, include_today: e.target.checked })} /> Include on today's roster</label>
         </div>
-        <div className="row">
+        <div className="form-submit-row">
           <button type="submit" className="btn btn-primary" disabled={createMut.isPending}>
             Add room
           </button>
@@ -243,8 +241,8 @@ export function RoomsPage() {
         const pagedRooms = allRooms.slice(start, start + PAGE_SIZE);
         return (
           <>
-            <div className="table-wrap">
-              <table>
+            <div className="table-wrap responsive-table-wrap">
+              <table className="responsive-table">
                 <thead>
                   <tr><th>Room</th><th>Wing</th><th>Floor</th><th>Type</th><th>Features</th><th>Status</th><th></th></tr>
                 </thead>
@@ -253,20 +251,22 @@ export function RoomsPage() {
                     <tr><td colSpan={7} className="muted">No rooms found.</td></tr>
                   ) : pagedRooms.map((r) => (
                     <tr key={r.id}>
-                      <td><strong>{r.number}</strong></td>
-                      <td>{r.wing || "—"}</td>
-                      <td>{r.floor}</td>
-                      <td>{r.room_type_label}</td>
-                      <td className="small muted">
-                        {r.features.bedrooms} bed · {r.features.bathrooms} bath
-                        {r.features.living_area ? " · living" : ""}
-                        {r.features.kitchen ? " · kitchen" : ""}
-                        {r.features.balcony ? " · balcony" : ""}
-                        {(r.features.sub_rooms || []).length > 0 ? ` · sub: ${r.features.sub_rooms!.join(", ")}` : ""}
+                      <td data-label="Room" className="responsive-cell-primary"><strong>{r.number}</strong></td>
+                      <td data-label="Wing">{r.wing || "—"}</td>
+                      <td data-label="Floor">{r.floor}</td>
+                      <td data-label="Type">{r.room_type_label}</td>
+                      <td data-label="Features" className="small muted">
+                        <span>
+                          {r.features.bedrooms} bed · {r.features.bathrooms} bath
+                          {r.features.living_area ? " · living" : ""}
+                          {r.features.kitchen ? " · kitchen" : ""}
+                          {r.features.balcony ? " · balcony" : ""}
+                          {(r.features.sub_rooms || []).length > 0 ? ` · sub: ${r.features.sub_rooms!.join(", ")}` : ""}
+                        </span>
                       </td>
-                      <td><span className={`badge ${r.active ? "badge-ok" : "badge-muted"}`}>{r.active ? "Active" : "Archived"}</span></td>
-                      <td>
-                        <div className="row">
+                      <td data-label="Status"><span className={`badge ${r.active ? "badge-ok" : "badge-muted"}`}>{r.active ? "Active" : "Archived"}</span></td>
+                      <td data-label="Actions" className="responsive-cell-actions">
+                        <div className="responsive-actions">
                           <button
                             type="button"
                             className="btn btn-sm"

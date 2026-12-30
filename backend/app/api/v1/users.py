@@ -215,7 +215,7 @@ def update_user(
                     {"email": "Already in use"},
                 )
             user.email = norm
-            # Require fresh verification after an email change
+            # Require fresh verification after an email/username change
             user.verified_at = None
             email_changed = True
             revoke_all_user_sessions(db, user.id)
@@ -260,7 +260,7 @@ def update_user(
     )
     db.commit()
 
-    if email_changed and user.active:
+    if email_changed and user.active and user.role == "ADMIN":
         settings = get_settings()
         raw = issue_account_token(db, user, "VERIFY_EMAIL")
         db.commit()

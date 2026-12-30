@@ -79,7 +79,7 @@ export function AdminOverview() {
           <h1>Daily overview</h1>
           <p>Portfolio status across properties using each property's local calendar day.</p>
         </div>
-        <div className="row">
+        <div className="admin-header-controls overview-header-controls">
           <select
             className="select"
             aria-label="Filter property"
@@ -89,7 +89,6 @@ export function AdminOverview() {
               setSelectedProperty(nextId);
               writeSessionPref("overview_property_id", nextId);
             }}
-            style={{ width: "auto" }}
           >
             <option value="">All properties</option>
             {data.properties.map((p) => (
@@ -98,20 +97,25 @@ export function AdminOverview() {
               </option>
             ))}
           </select>
-          <input
-            type="date"
-            className="input"
-            aria-label="Work date"
-            value={selectedDate}
-            onChange={(e) => setSelectedDate(e.target.value)}
-            style={{ width: "auto" }}
-          />
-          {selectedDate && (
-            <button type="button" className="btn btn-sm" onClick={() => setSelectedDate("")}>
-              Today
-            </button>
-          )}
-          <Link to="/admin/roster" className="btn btn-sm">
+          <div className={`overview-date-group${selectedDate ? "" : " overview-date-single"}`}>
+            <input
+              type="date"
+              className="input"
+              aria-label="Work date"
+              value={selectedDate}
+              onChange={(e) => setSelectedDate(e.target.value)}
+            />
+            {selectedDate && (
+              <button
+                type="button"
+                className="btn btn-sm overview-today-btn"
+                onClick={() => setSelectedDate("")}
+              >
+                Today
+              </button>
+            )}
+          </div>
+          <Link to="/admin/roster" className="btn btn-primary btn-sm">
             Inspections
           </Link>
         </div>
@@ -144,13 +148,13 @@ export function AdminOverview() {
         </button>
       </div>
 
-      <div className="row muted small" style={{ gap: "1rem" }}>
+      <div className="row muted small" style={{ gap: "0.35rem 1rem" }}>
         <span>Submitted visits: <strong>{display.submitted_visits}</strong></span>
         <span>Open unresolved issues (all days): <strong>{display.open_issues}</strong></span>
       </div>
 
-      <div className="table-wrap">
-        <table>
+      <div className="table-wrap responsive-table-wrap">
+        <table className="responsive-table">
           <thead>
             <tr>
               <th>Property</th>
@@ -176,29 +180,31 @@ export function AdminOverview() {
             ) : (
               data.properties.map((p) => (
                 <tr key={p.property_id}>
-                  <td>
+                  <td data-label="Property" className="responsive-cell-primary">
                     <strong>{p.property_name}</strong>
                     <div className="small muted">{p.timezone}</div>
                   </td>
-                  <td>{fmtDate(p.work_date)}</td>
-                  <td>{p.due}</td>
-                  <td>{p.inspected}</td>
-                  <td>{p.approved}</td>
-                  <td>{p.requires_correction}</td>
-                  <td>{p.pending}</td>
-                  <td>{p.excluded}</td>
-                  <td>{p.open_issues}</td>
-                  <td>
+                  <td data-label="Local date">{fmtDate(p.work_date)}</td>
+                  <td data-label="Due">{p.due}</td>
+                  <td data-label="Inspected">{p.inspected}</td>
+                  <td data-label="Check-in ready">{p.approved}</td>
+                  <td data-label="Correction">{p.requires_correction}</td>
+                  <td data-label="Pending">{p.pending}</td>
+                  <td data-label="Excluded">{p.excluded}</td>
+                  <td data-label="Open issues">{p.open_issues}</td>
+                  <td data-label="Last email">
                     {p.last_email_state ? (
                       <StatusBadge status={p.last_email_state} />
                     ) : (
                       <span className="muted small">—</span>
                     )}
                   </td>
-                  <td>
-                    <Link className="btn btn-sm" to={`/admin/roster?property_id=${p.property_id}&date=${p.work_date}`}>
-                      Inspections
-                    </Link>
+                  <td data-label="Actions" className="responsive-cell-actions">
+                    <div className="responsive-actions">
+                      <Link className="btn btn-sm" to={`/admin/roster?property_id=${p.property_id}&date=${p.work_date}`}>
+                        Inspections
+                      </Link>
+                    </div>
                   </td>
                 </tr>
               ))

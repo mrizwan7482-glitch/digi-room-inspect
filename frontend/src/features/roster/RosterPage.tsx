@@ -122,7 +122,7 @@ export function RosterPage() {
           <h1>Inspections</h1>
           <p>Review room status, submitted inspections, exclusions, and open drafts.</p>
         </div>
-        <div className="row" style={{ flexWrap: "wrap", gap: "0.55rem" }}>
+        <div className="admin-header-controls">
           <select
             className="select"
             aria-label="Property"
@@ -133,13 +133,18 @@ export function RosterPage() {
               writeSessionPref("roster_property_id", nextId);
               setParam("property_id", nextId);
             }}
-            style={{ width: "auto" }}
           >
             {props.map((p) => (
               <option key={p.id} value={p.id}>{p.name}</option>
             ))}
           </select>
-          <input type="date" className="input" aria-label="Date" value={workDate || rosterData?.work_date || ""} onChange={(e) => setParam("date", e.target.value)} style={{ width: "auto" }} />
+          <input
+            type="date"
+            className="input"
+            aria-label="Date"
+            value={workDate || rosterData?.work_date || ""}
+            onChange={(e) => setParam("date", e.target.value)}
+          />
         </div>
       </div>
 
@@ -178,21 +183,19 @@ export function RosterPage() {
         </div>
       </div>
 
-      <div className="row" style={{ flexWrap: "wrap", gap: "0.55rem" }}>
+      <div className="filter-bar">
         <input
-          className="input"
+          className="input filter-search"
           placeholder="Search room or ref..."
           aria-label="Search room or ref"
           value={search}
           onChange={(e) => setSearch(e.target.value)}
-          style={{ flex: "1 1 160px", minWidth: 140 }}
         />
         <select
-          className="select"
+          className="select filter-select filter-select-full"
           aria-label="Filter by room type"
           value={roomTypeFilter}
           onChange={(e) => setRoomTypeFilter(e.target.value)}
-          style={{ flex: "1 1 150px", width: "auto", minWidth: 140 }}
         >
           <option value="">All room types</option>
           {roomTypeOptions.map(([code, label]) => (
@@ -206,8 +209,8 @@ export function RosterPage() {
       {isLoading ? (
         <LoadingState label="Loading roster..." />
       ) : (
-        <div className="table-wrap">
-          <table>
+        <div className="table-wrap responsive-table-wrap">
+          <table className="responsive-table">
             <thead>
               <tr>
                 <th>Room</th>
@@ -222,32 +225,48 @@ export function RosterPage() {
               </tr>
             </thead>
             <tbody>
-              {items.map((item) => (
+              {items.length === 0 ? (
+                <tr>
+                  <td colSpan={9} className="muted">No rooms match the selected filters.</td>
+                </tr>
+              ) : items.map((item) => {
+                const hasNotes = Boolean(item.exclusion_reason || item.access_note);
+                const hasActions = Boolean(
+                  item.latest_inspection ||
+                  item.active_draft ||
+                  item.excluded ||
+                  (item.excluded_sub_rooms?.length ?? 0) > 0,
+                );
+                return (
                 <tr key={item.id}>
-                  <td>
+                  <td data-label="Room" className="responsive-cell-primary">
                     <strong>{item.room_number}</strong>
                     <div className="small muted">Floor {item.floor}</div>
                     {item.open_issue && <span className="badge badge-danger">Open issue</span>}
                   </td>
-                  <td>{item.room_type_label}</td>
-                  <td>
-                    <StatusBadge status={item.status} />
-                    {item.active_draft && (
-                      <div className="small muted">Draft by {item.active_draft.supervisor_name}</div>
-                    )}
+                  <td data-label="Type">{item.room_type_label}</td>
+                  <td data-label="Status">
+                    <div>
+                      <StatusBadge status={item.status} />
+                      {item.active_draft && (
+                        <div className="small muted">Draft by {item.active_draft.supervisor_name}</div>
+                      )}
+                    </div>
                   </td>
-                  <td className="small">{item.latest_inspection?.supervisor_name || "—"}</td>
-                  <td className="small">{item.latest_inspection ? fmtLocalTime(item.latest_inspection.submitted_at) : "—"}</td>
-                  <td className="small">
+                  <td data-label="Supervisor" className="small">{item.latest_inspection?.supervisor_name || "—"}</td>
+                  <td data-label="Submitted" className="small">{item.latest_inspection ? fmtLocalTime(item.latest_inspection.submitted_at) : "—"}</td>
+                  <td data-label="Ref" className="small">
                     {item.latest_inspection ? <code>{item.latest_inspection.id.slice(0, 8).toUpperCase()}</code> : "—"}
                   </td>
-                  <td>{item.submitted_visits_count}</td>
-                  <td className="small">
-                    {item.exclusion_reason && <div><strong>Excluded:</strong> {item.exclusion_reason}</div>}
-                    {item.access_note && <div><strong>Exclusion note:</strong> {item.access_note}</div>}
+                  <td data-label="Visits">{item.submitted_visits_count}</td>
+                  <td data-label="Notes" className={`small${hasNotes ? "" : " responsive-hide-empty"}`}>
+                    <div>
+                      {item.exclusion_reason && <div><strong>Excluded:</strong> {item.exclusion_reason}</div>}
+                      {item.access_note && <div><strong>Exclusion note:</strong> {item.access_note}</div>}
+                    </div>
                   </td>
-                  <td>
-                    <div className="row">
+                  <td data-label="Actions" className={`responsive-cell-actions${hasActions ? "" : " responsive-hide-empty"}`}>
+                    <div className="responsive-actions">
                       {item.latest_inspection && (
                         <Link className="btn btn-sm" to={`/admin/inspections/${item.latest_inspection.id}`}>
                           View
@@ -276,7 +295,8 @@ export function RosterPage() {
                     </div>
                   </td>
                 </tr>
-              ))}
+                );
+              })}
             </tbody>
           </table>
         </div>
