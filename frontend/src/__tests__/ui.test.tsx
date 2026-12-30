@@ -5,6 +5,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { StatusBadge, fmtPct, fmtTimeOnly, readSessionPref, resolvePropertyId, todayIsoDate, writeSessionPref } from "../components/Ui";
 import App from "../App";
 import { LoginPage } from "../features/auth/AuthPages";
+import { AdminOverview } from "../features/dashboard/AdminOverview";
 import { InspectionVisitPage } from "../features/inspections/InspectionVisitPage";
 import { SupervisorTodayPage } from "../features/inspections/SupervisorPages";
 import { PropertiesPage } from "../features/properties/PropertiesPage";
@@ -1514,5 +1515,120 @@ describe("UI primitives", () => {
     expect(screen.getByText((_c, el) => el?.className === "topbar-user-name" && el.textContent === "Hi, Ayesha Admin")).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "Go back" })).not.toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Sign out" }).closest(".topbar-meta")).toBeTruthy();
+  });
+
+  it("defaults AdminOverview datepicker to today, omits Local date column, and filters open issues by selected date", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url === "/api/v1/dashboard") {
+          return makeJsonResponse({
+            totals: {
+              due: 5,
+              inspected: 2,
+              approved: 2,
+              requires_correction: 0,
+              pending: 3,
+              excluded: 0,
+              submitted_visits: 2,
+              open_issues: 0,
+              completion_pct: 40,
+              approval_rate_pct: 100,
+            },
+            properties: [
+              {
+                property_id: "prop-1",
+                property_code: "H2A",
+                property_name: "Home2 Apartments",
+                timezone: "Asia/Kolkata",
+                work_date: "2026-12-28",
+                due: 5,
+                inspected: 2,
+                approved: 2,
+                requires_correction: 0,
+                pending: 3,
+                excluded: 0,
+                submitted_visits: 2,
+                open_issues: 0,
+                completion_pct: 40,
+                approval_rate_pct: 100,
+                last_report_state: null,
+                last_email_state: null,
+              },
+            ],
+          });
+        }
+        if (url === "/api/v1/dashboard?date=2026-12-27") {
+          return makeJsonResponse({
+            totals: {
+              due: 5,
+              inspected: 5,
+              approved: 4,
+              requires_correction: 1,
+              pending: 0,
+              excluded: 0,
+              submitted_visits: 5,
+              open_issues: 1,
+              completion_pct: 100,
+              approval_rate_pct: 80,
+            },
+            properties: [
+              {
+                property_id: "prop-1",
+                property_code: "H2A",
+                property_name: "Home2 Apartments",
+                timezone: "Asia/Kolkata",
+                work_date: "2026-12-27",
+                due: 5,
+                inspected: 5,
+                approved: 4,
+                requires_correction: 1,
+                pending: 0,
+                excluded: 0,
+                submitted_visits: 5,
+                open_issues: 1,
+                completion_pct: 100,
+                approval_rate_pct: 80,
+                last_report_state: "READY",
+                last_email_state: "ACCEPTED",
+              },
+            ],
+          });
+        }
+        throw new Error(`Unexpected fetch: ${url}`);
+      }),
+    );
+
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    render(
+      <QueryClientProvider client={qc}>
+        <MemoryRouter initialEntries={["/admin"]}>
+          <AdminOverview />
+        </MemoryRouter>
+      </QueryClientProvider>,
+    );
+
+    const dateInput = (await screen.findByLabelText("Work date")) as HTMLInputElement;
+    expect(dateInput.value).toBe("2026-12-28");
+    expect(dateInput.max).toBe("2026-12-28");
+    expect(screen.queryByText("Local date")).not.toBeInTheDocument();
+    expect(screen.queryByText("Open issues")).not.toBeInTheDocument();
+    expect(screen.queryByText(/Open unresolved issues/i)).not.toBeInTheDocument();
+    expect(screen.queryByText(/Submitted visits/i)).not.toBeInTheDocument();
+
+    // Future dates are blocked
+    fireEvent.change(screen.getByLabelText("Work date"), { target: { value: "2026-12-29" } });
+    expect((screen.getByLabelText("Work date") as HTMLInputElement).value).toBe("2026-12-28");
+
+    // Selecting a past date shows that date's open issues and Today reset button
+    fireEvent.change(screen.getByLabelText("Work date"), { target: { value: "2026-12-27" } });
+    expect(await screen.findByText("ACCEPTED")).toBeInTheDocument();
+    expect((screen.getByLabelText("Work date") as HTMLInputElement).value).toBe("2026-12-27");
+
+    fireEvent.click(screen.getByRole("button", { name: "Today" }));
+    expect(await screen.findByText("Inspected (40%)")).toBeInTheDocument();
+    expect(screen.queryByText("ACCEPTED")).not.toBeInTheDocument();
+    expect((screen.getByLabelText("Work date") as HTMLInputElement).value).toBe("2026-12-28");
   });
 });

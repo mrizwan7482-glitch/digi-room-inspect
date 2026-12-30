@@ -79,11 +79,16 @@ def portfolio_dashboard(
     }
     for p in props:
         d = get_property_dashboard(db, p, work_date)
-        # Attach last daily report & email result for Admin overview
+        target_date = date.fromisoformat(d["work_date"])
+        # Attach selected date's daily report & email result for Admin overview
         last_rep = db.scalar(
             select(Report)
-            .where(Report.property_id == p.id, Report.kind == "DAILY")
-            .order_by(Report.work_date.desc(), Report.revision.desc())
+            .where(
+                Report.property_id == p.id,
+                Report.kind == "DAILY",
+                Report.work_date == target_date,
+            )
+            .order_by(Report.revision.desc())
             .limit(1)
         )
         last_email_state = None

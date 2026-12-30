@@ -94,12 +94,15 @@ def compute_property_totals(
         visit_q = visit_q.where(Inspection.submitted_at <= cutoff_utc)
     submitted_visits = db.scalar(visit_q) or 0
 
-    # Open issues at cutoff (or currently open if cutoff_utc is None)
+    # Open issues for the selected date (or up to cutoff_utc when building a report snapshot)
     if cutoff_utc is None:
         open_issues = db.scalar(
-            select(func.count(Issue.id)).where(
+            select(func.count(Issue.id))
+            .join(Inspection, Inspection.id == Issue.latest_failed_visit)
+            .where(
                 Issue.property_id == property_id,
                 Issue.resolved_at.is_(None),
+                Inspection.work_date == work_date,
             )
         ) or 0
     else:

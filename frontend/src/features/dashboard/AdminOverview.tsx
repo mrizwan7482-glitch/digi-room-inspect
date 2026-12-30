@@ -1,15 +1,15 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { Link, useNavigate } from "react-router-dom";
 import { apiFetch } from "../../lib/api";
 import {
   ErrorBanner,
-  fmtDate,
   fmtPct,
   LoadingState,
   readSessionPref,
   resolvePropertyId,
   StatusBadge,
+  todayIsoDate,
   writeSessionPref,
 } from "../../components/Ui";
 
@@ -40,6 +40,7 @@ interface PortfolioData {
 
 export function AdminOverview() {
   const [selectedDate, setSelectedDate] = useState("");
+  const [todayWorkDate, setTodayWorkDate] = useState("");
   const [selectedProperty, setSelectedProperty] = useState(() => readSessionPref("overview_property_id"));
   const navigate = useNavigate();
 
@@ -49,7 +50,14 @@ export function AdminOverview() {
       apiFetch<PortfolioData>(
         selectedDate ? `/dashboard?date=${encodeURIComponent(selectedDate)}` : "/dashboard",
       ),
+    placeholderData: (prev) => prev,
   });
+
+  useEffect(() => {
+    if (!selectedDate && data?.properties?.length) {
+      setTodayWorkDate(data.properties[0].work_date);
+    }
+  }, [selectedDate, data]);
 
   if (isLoading) return <LoadingState label="Loading daily overview..." />;
   if (error) return <ErrorBanner message={(error as Error).message} />;
@@ -63,21 +71,31 @@ export function AdminOverview() {
   const activeProp = activePropId
     ? data.properties.find((p) => p.property_id === activePropId) || null
     : null;
+  const fallbackToday = todayWorkDate || todayIsoDate();
+  const currentServerToday = activeProp?.work_date || data.properties[0]?.work_date;
+  const maxWorkDate = (!selectedDate ? currentServerToday : undefined) || fallbackToday;
+  const defaultWorkDate = currentServerToday || fallbackToday;
+  const effectiveDate = selectedDate || defaultWorkDate;
+  const isPastDate = Boolean(selectedDate && maxWorkDate && selectedDate < maxWorkDate);
   const display = activeProp || data.totals;
   const goRoster = (statusFilter?: string) => {
     const qs = new URLSearchParams();
     if (activePropId) qs.set("property_id", activePropId);
-    if (selectedDate) qs.set("date", selectedDate);
+    if (effectiveDate) qs.set("date", effectiveDate);
     if (statusFilter) qs.set("status", statusFilter);
     navigate(`/admin/roster?${qs.toString()}`);
   };
+  const headerRosterQs = new URLSearchParams();
+  if (activePropId) headerRosterQs.set("property_id", activePropId);
+  if (effectiveDate) headerRosterQs.set("date", effectiveDate);
+  const headerRosterTo = headerRosterQs.toString() ? `/admin/roster?${headerRosterQs.toString()}` : "/admin/roster";
 
   return (
     <div className="stack">
       <div className="page-header">
         <div>
           <h1>Daily overview</h1>
-          <p>Portfolio status across properties using each property's local calendar day.</p>
+          <p>Portfolio status across properties for the selected date.</p>
         </div>
         <div className="admin-header-controls overview-header-controls">
           <select
@@ -97,15 +115,24 @@ export function AdminOverview() {
               </option>
             ))}
           </select>
-          <div className={`overview-date-group${selectedDate ? "" : " overview-date-single"}`}>
+          <div className={`overview-date-group${isPastDate ? "" : " overview-date-single"}`}>
             <input
               type="date"
               className="input"
               aria-label="Work date"
-              value={selectedDate}
-              onChange={(e) => setSelectedDate(e.target.value)}
+              max={maxWorkDate}
+              value={effectiveDate}
+              onChange={(e) => {
+                const next = e.target.value;
+                if (!next || next === maxWorkDate) {
+                  setSelectedDate("");
+                  return;
+                }
+                if (maxWorkDate && next > maxWorkDate) return;
+                setSelectedDate(next);
+              }}
             />
-            {selectedDate && (
+            {isPastDate && (
               <button
                 type="button"
                 className="btn btn-sm overview-today-btn"
@@ -115,7 +142,7 @@ export function AdminOverview() {
               </button>
             )}
           </div>
-          <Link to="/admin/roster" className="btn btn-primary btn-sm">
+          <Link to={headerRosterTo} className="btn btn-primary btn-sm">
             Inspections
           </Link>
         </div>
@@ -148,24 +175,17 @@ export function AdminOverview() {
         </button>
       </div>
 
-      <div className="row muted small" style={{ gap: "0.35rem 1rem" }}>
-        <span>Submitted visits: <strong>{display.submitted_visits}</strong></span>
-        <span>Open unresolved issues (all days): <strong>{display.open_issues}</strong></span>
-      </div>
-
       <div className="table-wrap responsive-table-wrap">
         <table className="responsive-table">
           <thead>
             <tr>
               <th>Property</th>
-              <th>Local date</th>
               <th>Due</th>
               <th>Inspected</th>
               <th>Check-in ready</th>
               <th>Correction</th>
               <th>Pending</th>
               <th>Excluded</th>
-              <th>Open issues</th>
               <th>Last email</th>
               <th></th>
             </tr>
@@ -173,7 +193,7 @@ export function AdminOverview() {
           <tbody>
             {data.properties.length === 0 ? (
               <tr>
-                <td colSpan={11} className="muted">
+                <td colSpan={9} className="muted">
                   No properties yet. <Link to="/admin/properties">Create your first property</Link>.
                 </td>
               </tr>
@@ -184,14 +204,12 @@ export function AdminOverview() {
                     <strong>{p.property_name}</strong>
                     <div className="small muted">{p.timezone}</div>
                   </td>
-                  <td data-label="Local date">{fmtDate(p.work_date)}</td>
                   <td data-label="Due">{p.due}</td>
                   <td data-label="Inspected">{p.inspected}</td>
                   <td data-label="Check-in ready">{p.approved}</td>
                   <td data-label="Correction">{p.requires_correction}</td>
                   <td data-label="Pending">{p.pending}</td>
                   <td data-label="Excluded">{p.excluded}</td>
-                  <td data-label="Open issues">{p.open_issues}</td>
                   <td data-label="Last email">
                     {p.last_email_state ? (
                       <StatusBadge status={p.last_email_state} />
