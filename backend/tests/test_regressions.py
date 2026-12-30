@@ -4,14 +4,14 @@ import uuid
 from datetime import UTC, datetime, timedelta
 
 import pytest
-from sqlalchemy import text
+from sqlalchemy import select, text
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.orm import Session
 
 from app.core.clock import local_date_for, now_utc, set_clock_override
 from app.core.config import get_settings
 from app.core.security import digest_token
-from app.models import AuditEvent, Report, ReportRecipient, SessionRecord
+from app.models import AuditEvent, Delivery, Report, ReportRecipient, SessionRecord
 from app.worker import run_worker_tick
 from tests.conftest import login_client, make_synthetic_jpeg, seed_user
 
@@ -1811,4 +1811,90 @@ def test_audit_events_filters_by_actor_action_date_and_property(db_session: Sess
     ).json()["items"]
     assert len(by_range) == 1
     assert by_range[0]["actor_label"] == "Sup1"
+
+
+def test_dashboard_scopes_open_issues_and_last_email_by_date(db_session: Session, make_client):
+    try:
+        set_clock_override(lambda: datetime(2026, 12, 20, 10, 0, 0, tzinfo=UTC))
+        _, sup1, _, ac, _, prop, room, _ = _setup_basic_property(db_session, make_client)
+
+        sc = make_client()
+        _, sc_csrf = login_client(sc, "sup1@example.test", "SupPassword123!")
+        roster_day1 = sc.get(f"/api/v1/properties/{prop['id']}/roster").json()["items"]
+        shift = sc.post(f"/api/v1/properties/{prop['id']}/shifts", headers={"X-CSRF-Token": sc_csrf}).json()["shift"]
+        draft = sc.post(
+            f"/api/v1/properties/{prop['id']}/inspections",
+            headers={"X-CSRF-Token": sc_csrf},
+            json={"roster_id": roster_day1[0]["id"], "shift_id": shift["id"]},
+        ).json()["inspection"]
+        ver = draft["version"]
+        for view in ("BEDROOM", "BATHROOM"):
+            ver = sc.post(
+                f"/api/v1/inspections/{draft['id']}/photos",
+                headers={"X-CSRF-Token": sc_csrf},
+                files={"file": (f"{view}.jpg", make_synthetic_jpeg(view, (40, 80, 120)), "image/jpeg")},
+                data={"capture_id": str(uuid.uuid4()), "view_code": view, "version": str(ver)},
+            ).json()["version"]
+        answers = [
+            {
+                "item_key": it["item_key"],
+                "result": "FAIL" if it["item_key"] == "bed.1.condition" else "PASS",
+                "note": "Scratch on wall" if it["item_key"] == "bed.1.condition" else None,
+            }
+            for it in draft["checklist_snapshot"]["items"]
+        ]
+        ver = sc.patch(
+            f"/api/v1/inspections/{draft['id']}",
+            headers={"X-CSRF-Token": sc_csrf},
+            json={"version": ver, "answers": answers},
+        ).json()["version"]
+        sub = sc.post(
+            f"/api/v1/inspections/{draft['id']}/submit",
+            headers={"X-CSRF-Token": sc_csrf, "Idempotency-Key": str(uuid.uuid4())},
+            json={"version": ver, "outcome": "REQUIRES_CORRECTION"},
+        )
+        assert sub.status_code == 200, sub.text
+
+        rep = Report(
+            property_id=uuid.UUID(prop["id"]),
+            kind="DAILY",
+            work_date=local_date_for(now_utc(), "Asia/Kolkata"),
+            revision=1,
+            state="READY",
+            filename="TEST_2026-12-20_daily.pdf",
+        )
+        db_session.add(rep)
+        db_session.flush()
+        rec = db_session.scalar(
+            select(ReportRecipient).where(ReportRecipient.property_id == uuid.UUID(prop["id"]))
+        )
+        assert rec is not None
+        db_session.add(
+            Delivery(
+                report_id=rep.id,
+                recipient_id=rec.id,
+                send_no=1,
+                address_snapshot="admin@example.test",
+                state="ACCEPTED",
+                message_id=f"msg-{uuid.uuid4()}@test",
+            )
+        )
+        db_session.commit()
+
+        # Next day (2026-12-21): today's overview should have 0 open issues and no email for today
+        set_clock_override(lambda: datetime(2026, 12, 21, 10, 0, 0, tzinfo=UTC))
+        dash_today = ac.get("/api/v1/dashboard").json()
+        assert dash_today["totals"]["open_issues"] == 0
+        assert dash_today["properties"][0]["work_date"] == "2026-12-21"
+        assert dash_today["properties"][0]["open_issues"] == 0
+        assert dash_today["properties"][0]["last_email_state"] is None
+
+        # Filtering overview to 2026-12-20 shows that day's open issue and email status
+        dash_past = ac.get("/api/v1/dashboard", params={"date": "2026-12-20"}).json()
+        assert dash_past["totals"]["open_issues"] == 1
+        assert dash_past["totals"]["requires_correction"] == 1
+        assert dash_past["properties"][0]["open_issues"] == 1
+        assert dash_past["properties"][0]["last_email_state"] == "ACCEPTED"
+    finally:
+        set_clock_override(None)
 
