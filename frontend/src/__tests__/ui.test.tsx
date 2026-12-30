@@ -3,6 +3,7 @@ import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { MemoryRouter, Route, Routes } from "react-router-dom";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { StatusBadge, fmtPct, fmtTimeOnly, readSessionPref, resolvePropertyId, todayIsoDate, writeSessionPref } from "../components/Ui";
+import App from "../App";
 import { LoginPage } from "../features/auth/AuthPages";
 import { InspectionVisitPage } from "../features/inspections/InspectionVisitPage";
 import { SupervisorTodayPage } from "../features/inspections/SupervisorPages";
@@ -1426,5 +1427,92 @@ describe("UI primitives", () => {
       exclude_sub_rooms: ["301-A", "301-C"],
       exclusion_reason: "Stayover",
     });
+  });
+
+  it("greets logged-in supervisor by username and admin by name in the top-right header", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url === "/api/v1/auth/me") {
+          return makeJsonResponse({
+            user: {
+              id: "sup-1",
+              name: "Mohammed Rizwan",
+              email: "rizwan",
+              role: "SUPERVISOR",
+              active: true,
+              verified: false,
+            },
+            csrf_token: "csrf-sup",
+          });
+        }
+        if (url === "/api/v1/properties") {
+          return makeJsonResponse({ items: [], open_draft: null });
+        }
+        throw new Error(`Unexpected fetch: ${url}`);
+      }),
+    );
+
+    const qcSup = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const { unmount } = render(
+      <QueryClientProvider client={qcSup}>
+        <MemoryRouter initialEntries={["/app"]}>
+          <AuthProvider>
+            <App />
+          </AuthProvider>
+        </MemoryRouter>
+      </QueryClientProvider>,
+    );
+
+    await waitFor(() => expect(screen.getByText("rizwan")).toBeInTheDocument());
+    expect(screen.getByText((_c, el) => el?.className === "topbar-user-name" && el.textContent === "Hi, rizwan")).toBeInTheDocument();
+    unmount();
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url === "/api/v1/auth/me") {
+          return makeJsonResponse({
+            user: {
+              id: "adm-1",
+              name: "Ayesha Admin",
+              email: "ayesha@home2.test",
+              role: "ADMIN",
+              active: true,
+              verified: true,
+            },
+            csrf_token: "csrf-adm",
+          });
+        }
+        if (url === "/api/v1/users" || url === "/api/v1/properties") {
+          return makeJsonResponse({ items: [] });
+        }
+        if (url.startsWith("/api/v1/dashboard")) {
+          return makeJsonResponse({
+            totals: { due: 0, inspected: 0, approved: 0, requires_correction: 0, pending: 0, excluded: 0, submitted_visits: 0, open_issues: 0, completion_pct: null, approval_rate_pct: null },
+            properties: [],
+          });
+        }
+        throw new Error(`Unexpected fetch: ${url}`);
+      }),
+    );
+
+    const qcAdm = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    render(
+      <QueryClientProvider client={qcAdm}>
+        <MemoryRouter initialEntries={["/admin/users"]}>
+          <AuthProvider>
+            <App />
+          </AuthProvider>
+        </MemoryRouter>
+      </QueryClientProvider>,
+    );
+
+    await waitFor(() => expect(screen.getByText("Ayesha Admin")).toBeInTheDocument());
+    expect(screen.getByText((_c, el) => el?.className === "topbar-user-name" && el.textContent === "Hi, Ayesha Admin")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Go back" })).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Sign out" }).closest(".topbar-meta")).toBeTruthy();
   });
 });

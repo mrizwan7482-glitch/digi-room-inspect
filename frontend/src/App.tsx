@@ -7,10 +7,8 @@ import {
   Route,
   Routes,
   useLocation,
-  useNavigate,
 } from "react-router-dom";
 import {
-  ArrowLeft,
   Building2,
   CalendarCheck,
   FileText,
@@ -94,17 +92,6 @@ function TopBar({ homeTo }: { homeTo: string }) {
   const { user, logout } = useAuth();
   const [signingOut, setSigningOut] = useState(false);
   const [logoutError, setLogoutError] = useState<string | null>(null);
-  const location = useLocation();
-  const navigate = useNavigate();
-  const isHome = location.pathname === homeTo;
-
-  const handleBack = () => {
-    if (window.history.length > 1) {
-      navigate(-1);
-    } else {
-      navigate(homeTo);
-    }
-  };
 
   const handleLogout = async () => {
     if (signingOut) return;
@@ -127,27 +114,21 @@ function TopBar({ homeTo }: { homeTo: string }) {
     <>
       <header className="topbar">
         <div className="topbar-left">
-          {!isHome && (
-            <button
-              type="button"
-              className="btn btn-ghost btn-sm topbar-nav-btn"
-              onClick={handleBack}
-              aria-label="Go back"
-            >
-              <ArrowLeft size={16} />
-              <span>Back</span>
-            </button>
-          )}
           <Link to={homeTo} className="topbar-brand" title="Go to home">
             <BrandLogo size={26} />
             <span className="topbar-brand-text">
-              Home2 <span style={{ fontWeight: 500, opacity: 0.8 }}>· Digi Room Inspect</span>
+              Home2 <span className="topbar-brand-sub" style={{ fontWeight: 500, opacity: 0.8 }}>· Digi Room Inspect</span>
             </span>
           </Link>
         </div>
         {user && (
           <div className="topbar-meta">
-            <span className="topbar-user-name">{user.name}</span>
+            <span
+              className="topbar-user-name"
+              title={user.role === "SUPERVISOR" ? `${user.name} (@${user.email})` : `${user.name} (${user.email})`}
+            >
+              Hi, <strong>{user.role === "SUPERVISOR" ? user.email : user.name}</strong>
+            </span>
             <button
               type="button"
               className="btn btn-ghost btn-sm"
