@@ -103,6 +103,7 @@ def _check_report_access(db: Session, auth: AuthContext, report: Report) -> Prop
 def list_reports(
     property_id: uuid.UUID,
     kind: str | None = Query(default=None),
+    work_date: date | None = Query(default=None),
     auth: AuthContext = Depends(get_current_auth),
     db: Session = Depends(get_db),
 ) -> dict:
@@ -115,6 +116,8 @@ def list_reports(
         q = q.where(Report.kind == "SHIFT", Report.shift_id.in_(shift_ids))
     elif kind:
         q = q.where(Report.kind == kind.upper())
+    if work_date is not None:
+        q = q.where(Report.work_date == work_date)
     rows = db.scalars(q.order_by(Report.created_at.desc()).limit(100)).all()
     return {"items": [_report_dict(db, r, prop) for r in rows]}
 

@@ -6,6 +6,7 @@ from datetime import UTC, datetime, timedelta
 import pytest
 from sqlalchemy import text
 from sqlalchemy.exc import DBAPIError
+from sqlalchemy.orm import Session
 
 from app.core.clock import local_date_for, now_utc, set_clock_override
 from app.core.config import get_settings
@@ -1613,5 +1614,201 @@ def test_room_exclusion_is_scoped_to_that_day_only(db_session: Session, make_cli
     assert mutate_past.json()["code"] == "PAST_ROSTER_READONLY"
 
 
+def test_list_reports_filters_by_work_date(db_session: Session, make_client):
+    from datetime import date
 
+    from app.core.clock import set_clock_override
+    from app.models import Property
+    from app.services.reports import get_or_create_daily_report
+
+    set_clock_override(lambda: datetime(2026, 12, 19, 10, 0, 0, tzinfo=UTC))
+    _, _, _, ac, _, prop, _, _ = _setup_basic_property(db_session, make_client)
+    prop_obj = db_session.get(Property, uuid.UUID(prop["id"]))
+    assert prop_obj is not None
+    get_or_create_daily_report(db_session, prop_obj, date(2026, 12, 18))
+    get_or_create_daily_report(db_session, prop_obj, date(2026, 12, 19))
+    db_session.commit()
+
+    all_res = ac.get(f"/api/v1/properties/{prop['id']}/reports")
+    assert all_res.status_code == 200
+    assert len(all_res.json()["items"]) == 2
+
+    filtered_res = ac.get(f"/api/v1/properties/{prop['id']}/reports?work_date=2026-12-18")
+    assert filtered_res.status_code == 200
+    items = filtered_res.json()["items"]
+    assert len(items) == 1
+    assert items[0]["work_date"] == "2026-12-18"
+
+
+def test_reinspection_requires_only_failed_area_photos(db_session: Session, make_client):
+    from app.core.clock import set_clock_override
+
+    set_clock_override(lambda: datetime(2026, 12, 18, 10, 0, 0, tzinfo=UTC))
+    _, _, _, ac, ac_csrf, prop, _, rt_map = _setup_basic_property(db_session, make_client)
+    bhk1_res = ac.post(
+        f"/api/v1/properties/{prop['id']}/rooms",
+        headers={"X-CSRF-Token": ac_csrf},
+        json={"number": "601", "floor": "6", "room_type_id": rt_map["BHK1"], "include_today": True},
+    )
+    assert bhk1_res.status_code == 201, bhk1_res.text
+
+    c1 = make_client()
+    _, c1_csrf = login_client(c1, "sup1@example.test", "SupPassword123!")
+    roster = {r["room_number"]: r for r in c1.get(f"/api/v1/properties/{prop['id']}/roster").json()["items"]}
+    shift = c1.post(f"/api/v1/properties/{prop['id']}/shifts", headers={"X-CSRF-Token": c1_csrf}).json()["shift"]
+
+    # Initial visit: Room, Common hall, Kitchen PASS; only Bathroom FAIL
+    draft1 = c1.post(
+        f"/api/v1/properties/{prop['id']}/inspections",
+        headers={"X-CSRF-Token": c1_csrf},
+        json={"roster_id": roster["601"]["id"], "shift_id": shift["id"]},
+    ).json()["inspection"]
+    answers1 = [
+        {
+            "item_key": it["item_key"],
+            "result": "FAIL" if it["item_key"] == "bath.1.condition" else "PASS",
+            "note": "Drain blocked" if it["item_key"] == "bath.1.condition" else None,
+        }
+        for it in draft1["checklist_snapshot"]["items"]
+    ]
+    ver1 = c1.patch(
+        f"/api/v1/inspections/{draft1['id']}",
+        headers={"X-CSRF-Token": c1_csrf},
+        json={"version": draft1["version"], "answers": answers1},
+    ).json()["version"]
+    for idx, view in enumerate(["BEDROOM", "BATHROOM", "LIVING", "KITCHEN"]):
+        jpg = make_synthetic_jpeg(view, (40 + idx * 30, 80, 120))
+        ver1 = c1.post(
+            f"/api/v1/inspections/{draft1['id']}/photos",
+            headers={"X-CSRF-Token": c1_csrf},
+            files={"file": (f"{view}.jpg", jpg, "image/jpeg")},
+            data={"capture_id": str(uuid.uuid4()), "view_code": view, "version": str(ver1)},
+        ).json()["version"]
+    sub1 = c1.post(
+        f"/api/v1/inspections/{draft1['id']}/submit",
+        headers={"X-CSRF-Token": c1_csrf, "Idempotency-Key": str(uuid.uuid4())},
+        json={"version": ver1, "outcome": "REQUIRES_CORRECTION"},
+    )
+    assert sub1.status_code == 200, sub1.text
+
+    # Reinspect preview & start: photo_policy.requirements has ONLY BATHROOM (no BEDROOM/LIVING/KITCHEN)
+    preview2 = c1.get(f"/api/v1/properties/{prop['id']}/roster/{roster['601']['id']}/preview").json()["inspection"]
+    assert [it["item_key"] for it in preview2["checklist_snapshot"]["items"]] == ["bath.1.condition"]
+    assert [r["slot"] for r in preview2["checklist_snapshot"]["photo_policy"]["requirements"]] == ["BATHROOM"]
+
+    draft2 = c1.post(
+        f"/api/v1/properties/{prop['id']}/inspections",
+        headers={"X-CSRF-Token": c1_csrf},
+        json={"roster_id": roster["601"]["id"], "shift_id": shift["id"]},
+    ).json()["inspection"]
+    assert [r["slot"] for r in draft2["checklist_snapshot"]["photo_policy"]["requirements"]] == ["BATHROOM"]
+
+    ver2 = c1.patch(
+        f"/api/v1/inspections/{draft2['id']}",
+        headers={"X-CSRF-Token": c1_csrf},
+        json={"version": draft2["version"], "answers": [{"item_key": "bath.1.condition", "result": "PASS", "note": None}]},
+    ).json()["version"]
+    jpg_bath = make_synthetic_jpeg("bath-fixed", (100, 160, 200))
+    ver2 = c1.post(
+        f"/api/v1/inspections/{draft2['id']}/photos",
+        headers={"X-CSRF-Token": c1_csrf},
+        files={"file": ("bath.jpg", jpg_bath, "image/jpeg")},
+        data={"capture_id": str(uuid.uuid4()), "view_code": "BATHROOM", "version": str(ver2)},
+    ).json()["version"]
+    sub2 = c1.post(
+        f"/api/v1/inspections/{draft2['id']}/submit",
+        headers={"X-CSRF-Token": c1_csrf, "Idempotency-Key": str(uuid.uuid4())},
+        json={"version": ver2, "outcome": "APPROVED"},
+    )
+    assert sub2.status_code == 200, sub2.text
+    assert sub2.json()["outcome"] == "APPROVED"
+
+
+def test_update_supervisor_username_does_not_send_verification_email(
+    db_session: Session,
+    make_client,
+    monkeypatch,
+):
+    from app.api.v1 import users as users_api
+
+    _, sup1, _, ac, ac_csrf, _, _, _ = _setup_basic_property(db_session, make_client)
+
+    def _boom(*args, **kwargs):
+        raise AssertionError("send_account_email must not be called for supervisor username changes")
+
+    monkeypatch.setattr(users_api, "send_account_email", _boom)
+
+    # Spaces in supervisor username return 422 with a clear message
+    bad_space = ac.patch(
+        f"/api/v1/users/{sup1.id}",
+        headers={"X-CSRF-Token": ac_csrf},
+        json={"email": "sup one"},
+    )
+    assert bad_space.status_code == 422
+    assert bad_space.json()["code"] == "INVALID_USERNAME"
+
+    # Valid supervisor username update succeeds without calling send_account_email
+    ok = ac.patch(
+        f"/api/v1/users/{sup1.id}",
+        headers={"X-CSRF-Token": ac_csrf},
+        json={"email": "sup1_renamed"},
+    )
+    assert ok.status_code == 200, ok.text
+    assert ok.json()["user"]["email"] == "sup1_renamed"
+
+    # Supervisor can log in with the new username
+    c_new = make_client()
+    login_client(c_new, "sup1_renamed", "SupPassword123!")
+
+
+def test_audit_events_filters_by_actor_action_date_and_property(db_session: Session, make_client):
+    admin, sup1, _, ac, _, prop, _, _ = _setup_basic_property(db_session, make_client)
+    now = now_utc()
+    yesterday = now - timedelta(days=1)
+
+    db_session.add_all(
+        [
+            AuditEvent(
+                actor_id=admin.id,
+                actor_label="Admin User",
+                property_id=prop["id"],
+                action="report.downloaded",
+                entity_kind="report",
+                entity_id=str(uuid.uuid4()),
+                details_json={"filename": "today.pdf"},
+                occurred_at=now,
+            ),
+            AuditEvent(
+                actor_id=sup1.id,
+                actor_label="Sup1",
+                property_id=None,
+                action="auth.login",
+                entity_kind="user",
+                entity_id=str(sup1.id),
+                details_json={},
+                occurred_at=yesterday,
+            ),
+        ]
+    )
+    db_session.commit()
+
+    by_actor = ac.get("/api/v1/audit-events", params={"actor": "sup1"}).json()["items"]
+    assert len(by_actor) >= 1
+    assert all("sup1" in item["actor_label"].lower() for item in by_actor)
+
+    by_action_prop = ac.get(
+        "/api/v1/audit-events",
+        params={"action": "report.", "property_id": prop["id"]},
+    ).json()["items"]
+    assert len(by_action_prop) == 1
+    assert by_action_prop[0]["action"] == "report.downloaded"
+
+    day_start = (yesterday - timedelta(hours=1)).isoformat()
+    day_end = (yesterday + timedelta(hours=1)).isoformat()
+    by_range = ac.get(
+        "/api/v1/audit-events",
+        params={"occurred_from": day_start, "occurred_to": day_end, "action": "auth.login"},
+    ).json()["items"]
+    assert len(by_range) == 1
+    assert by_range[0]["actor_label"] == "Sup1"
 

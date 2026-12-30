@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import uuid
-from datetime import date
+from datetime import UTC, date, datetime
 from typing import Any
 
 from fastapi import APIRouter, Depends, Query, status
@@ -797,15 +797,26 @@ def list_recurring_issues(
 def list_audit_events(
     property_id: uuid.UUID | None = Query(default=None),
     action: str | None = Query(default=None),
-    limit: int = Query(default=50, ge=1, le=100),
+    actor: str | None = Query(default=None),
+    occurred_from: datetime | None = Query(default=None),
+    occurred_to: datetime | None = Query(default=None),
+    limit: int = Query(default=80, ge=1, le=200),
     auth: AuthContext = Depends(require_admin),
     db: Session = Depends(get_db),
 ) -> dict:
     q = select(AuditEvent)
     if property_id is not None:
         q = q.where(AuditEvent.property_id == property_id)
-    if action:
+    if action and action.strip():
         q = q.where(AuditEvent.action.ilike(f"%{action.strip()}%"))
+    if actor and actor.strip():
+        q = q.where(AuditEvent.actor_label.ilike(f"%{actor.strip()}%"))
+    if occurred_from is not None:
+        start_dt = occurred_from if occurred_from.tzinfo else occurred_from.replace(tzinfo=UTC)
+        q = q.where(AuditEvent.occurred_at >= start_dt)
+    if occurred_to is not None:
+        end_dt = occurred_to if occurred_to.tzinfo else occurred_to.replace(tzinfo=UTC)
+        q = q.where(AuditEvent.occurred_at <= end_dt)
     events = db.scalars(q.order_by(AuditEvent.occurred_at.desc()).limit(limit)).all()
     return {
         "items": [

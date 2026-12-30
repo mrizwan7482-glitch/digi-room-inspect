@@ -163,6 +163,10 @@ export function UsersPage() {
       setError(role === "SUPERVISOR" ? "Username is required." : "Email is required.");
       return;
     }
+    if (role === "SUPERVISOR" && /\s/.test(norm)) {
+      setError("Username cannot contain spaces.");
+      return;
+    }
     if ((data?.items || []).some((u) => u.email.toLowerCase() === norm)) {
       setError("An account with this username or email already exists.");
       return;
@@ -184,7 +188,7 @@ export function UsersPage() {
           <h1>Users & Login Audit</h1>
           <p>Manage supervisors and admins, property access, and sign-in audit history.</p>
         </div>
-        <div className="row" style={{ gap: "0.4rem" }}>
+        <div className="admin-header-controls admin-header-tabs">
           <button
             type="button"
             className={`btn btn-sm ${tab === "USERS" ? "btn-primary" : ""}`}
@@ -272,7 +276,7 @@ export function UsersPage() {
         {role === "SUPERVISOR" && (propsData?.items || []).length > 0 && (
           <div className="stack" style={{ gap: "0.35rem" }}>
             <strong className="small">Assign properties</strong>
-            <div className="row" style={{ flexWrap: "wrap", gap: "0.85rem" }}>
+            <div className="checkbox-chip-row">
               {(propsData?.items || []).map((p) => (
                 <label key={p.id} className="row small" style={{ cursor: "pointer" }}>
                   <input
@@ -286,46 +290,43 @@ export function UsersPage() {
             </div>
           </div>
         )}
-        <div>
+        <div className="form-submit-row">
           <button type="submit" className="btn btn-primary" disabled={createMut.isPending}>
             {role === "SUPERVISOR" || password.trim() ? "Create account" : "Create & send setup link"}
           </button>
         </div>
       </form>
 
-      <div className="row" style={{ flexWrap: "wrap", gap: "0.5rem" }}>
+      <div className="filter-bar">
         <input
-          className="input"
+          className="input filter-search"
           placeholder="Search name, username, or email..."
           aria-label="Search users"
           value={search}
           onChange={(e) => setSearch(e.target.value)}
-          style={{ flex: 1, minWidth: 200 }}
         />
         <select
-          className="select"
+          className="select filter-select"
           aria-label="Filter by role"
           value={roleFilter}
           onChange={(e) => setRoleFilter(e.target.value)}
-          style={{ width: "auto" }}
         >
           <option value="">All roles</option>
           <option value="SUPERVISOR">Supervisor</option>
           <option value="ADMIN">Admin</option>
         </select>
         <select
-          className="select"
+          className="select filter-select"
           aria-label="Filter by status"
           value={statusFilter}
           onChange={(e) => setStatusFilter(e.target.value)}
-          style={{ width: "auto" }}
         >
           <option value="">All statuses</option>
           <option value="ACTIVE">Active</option>
           <option value="INACTIVE">Inactive</option>
         </select>
         <select
-          className="select"
+          className="select filter-select filter-select-full"
           aria-label="Filter by property"
           value={activePropFilter}
           onChange={(e) => {
@@ -333,7 +334,6 @@ export function UsersPage() {
             setPropFilter(nextId);
             writeSessionPref("users_property_id", nextId);
           }}
-          style={{ width: "auto" }}
         >
           <option value="">All properties</option>
           {(propsData?.items || []).map((p) => (
@@ -342,8 +342,8 @@ export function UsersPage() {
         </select>
       </div>
 
-      <div className="table-wrap">
-        <table>
+      <div className="table-wrap responsive-table-wrap">
+        <table className="responsive-table">
           <thead>
             <tr>
               <th>User</th>
@@ -380,11 +380,11 @@ export function UsersPage() {
               }
               return filteredUsers.map((u) => (
               <tr key={u.id}>
-                <td>
+                <td data-label="User" className="responsive-cell-primary">
                   <strong>{u.name}</strong>
                   <div className="small muted">{u.email}</div>
                 </td>
-                <td>
+                <td data-label="Role">
                   {u.is_super_admin ? (
                     <span className="badge" style={{ background: "var(--primary)", color: "#fff" }}>
                       SUPER ADMIN
@@ -393,23 +393,25 @@ export function UsersPage() {
                     <span className="badge badge-accent">{u.role}</span>
                   )}
                 </td>
-                <td>
-                  <span className={`badge ${u.active ? "badge-ok" : "badge-muted"}`}>{u.active ? "Active" : "Inactive"}</span>{" "}
-                  {u.role === "ADMIN" && !u.verified && (
-                    <span className="badge badge-warn" title="Required only before receiving daily report emails">
-                      Email unverified
-                    </span>
-                  )}
+                <td data-label="Status">
+                  <div>
+                    <span className={`badge ${u.active ? "badge-ok" : "badge-muted"}`}>{u.active ? "Active" : "Inactive"}</span>{" "}
+                    {u.role === "ADMIN" && !u.verified && (
+                      <span className="badge badge-warn" title="Required only before receiving daily report emails">
+                        Email unverified
+                      </span>
+                    )}
+                  </div>
                 </td>
-                <td className="small">
+                <td data-label="Properties" className="small">
                   {u.role === "ADMIN"
                     ? "All properties"
                     : u.assignments.length > 0
                       ? u.assignments.map((a) => a.name).join(", ")
                       : "None"}
                 </td>
-                <td>
-                  <div className="row">
+                <td data-label="Actions" className="responsive-cell-actions">
+                  <div className="responsive-actions">
                     {(!u.is_super_admin || isSuperAdmin) && (
                       <button
                         type="button"
@@ -571,6 +573,10 @@ function EditUserModal({
     const norm = email.trim().toLowerCase();
     if (!norm) {
       setError(user.role === "ADMIN" ? "Email is required." : "Username is required.");
+      return;
+    }
+    if (user.role === "SUPERVISOR" && /\s/.test(norm)) {
+      setError("Username cannot contain spaces.");
       return;
     }
     if (existingUsers.some((u) => u.id !== user.id && u.email.toLowerCase() === norm)) {

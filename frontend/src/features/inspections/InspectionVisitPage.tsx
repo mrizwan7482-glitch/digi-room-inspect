@@ -109,6 +109,8 @@ export function InspectionVisitPage() {
   const { data, isLoading, error: loadErr } = useQuery({
     queryKey: isPreview ? ["inspection-preview", propertyId, rosterId] : ["inspection", inspectionId],
     enabled: Boolean(inspectionId || isPreview),
+    gcTime: isPreview ? 0 : 5 * 60 * 1000,
+    refetchOnMount: "always",
     queryFn: () =>
       isPreview
         ? apiFetch<{ inspection: InspectionDetail }>(`/properties/${propertyId}/roster/${rosterId}/preview`)
@@ -127,6 +129,7 @@ export function InspectionVisitPage() {
 
   return (
     <DraftEditor
+      key={`${data.inspection.id}:${data.inspection.parent_id || "root"}`}
       initial={data.inspection}
       onSubmitted={(submittedId) => {
         setJustSubmittedId(submittedId);
@@ -134,6 +137,7 @@ export function InspectionVisitPage() {
         qc.invalidateQueries({ queryKey: ["roster", data.inspection.property_id] });
         qc.invalidateQueries({ queryKey: ["my-properties"] });
         qc.invalidateQueries({ queryKey: ["inspection", submittedId] });
+        qc.removeQueries({ queryKey: ["inspection-preview"] });
         if (isPreview) {
           navigate(`/app/inspections/${submittedId}`, { replace: true, state: { justSubmitted: true } });
         }
@@ -141,6 +145,7 @@ export function InspectionVisitPage() {
       onDiscarded={() => {
         qc.invalidateQueries({ queryKey: ["roster", data.inspection.property_id] });
         qc.invalidateQueries({ queryKey: ["my-properties"] });
+        qc.removeQueries({ queryKey: ["inspection-preview"] });
         navigate(`/app/properties/${data.inspection.property_id}`);
       }}
     />
@@ -323,6 +328,10 @@ function DraftEditor({
     return map;
   });
   const [remarks, setRemarks] = useState(initial.remarks || "");
+  const lastSavedRemarksRef = useRef((initial.remarks || "").trim());
+  const lastSavedNotesRef = useRef<Record<string, string>>(
+    Object.fromEntries(initial.answers.map((a) => [a.item_key, (a.note || "").trim()])),
+  );
   const [photos, setPhotos] = useState<PhotoItem[]>(initial.photos);
   const [saveStatus, setSaveStatus] = useState<string>("Not yet saved");
   const [error, setError] = useState<string | null>(null);
@@ -334,6 +343,7 @@ function DraftEditor({
     null | { scope: "ALL" } | { scope: "ITEM"; itemKey: string; label: string }
   >(null);
   const [submitting, setSubmitting] = useState(false);
+  const [discarding, setDiscarding] = useState(false);
   const submitKeyRef = useRef<string | null>(null);
 
   // Native camera capture state (auto-uploads with checklist area label)
@@ -429,9 +439,41 @@ function DraftEditor({
 
   // Serialized save queue
   const saveQueueRef = useRef(Promise.resolve());
+  const discardIfEmptyInQueue = useCallback(() => {
+    setSaveStatus("Saving...");
+    saveQueueRef.current = saveQueueRef.current.then(async () => {
+      const activeId = draftIdRef.current;
+      if (!activeId) {
+        setSaveStatus("Not yet saved");
+        return;
+      }
+      try {
+        await apiJson(`/inspections/${activeId}/discard`, "POST", { reason: "Cleared empty draft" });
+        draftIdRef.current = null;
+        versionRef.current = 0;
+        lastSavedRemarksRef.current = "";
+        lastSavedNotesRef.current = {};
+        setSaveStatus("Not yet saved");
+        setError(null);
+        try { localStorage.removeItem(storageKey); } catch { /* ignore */ }
+        qc.invalidateQueries({ queryKey: ["roster", initial.property_id] });
+        qc.invalidateQueries({ queryKey: ["my-properties"] });
+        if (initial.roster_id) {
+          window.history.replaceState(null, "", `/app/properties/${initial.property_id}/inspect/${initial.roster_id}`);
+        }
+      } catch (err) {
+        setSaveStatus("Save failed — retry");
+        setError(err instanceof ApiError ? err.message : "Could not clear empty draft.");
+      }
+    });
+  }, [initial.property_id, initial.roster_id, qc, storageKey]);
+
   const enqueueSave = useCallback(
     (changedAnswers: { item_key: string; result: "PASS" | "FAIL" | "NA" | null; note: string | null }[], nextRemarks?: string) => {
-      if (!draftIdRef.current && changedAnswers.length === 0 && !(nextRemarks || "").trim()) {
+      const hasMeaningfulPayload =
+        changedAnswers.some((a) => a.result !== null) ||
+        Boolean((nextRemarks || "").trim());
+      if (!draftIdRef.current && !hasMeaningfulPayload) {
         return;
       }
       setSaveStatus("Saving...");
@@ -460,23 +502,33 @@ function DraftEditor({
     [ensureDraftId],
   );
 
+  const noteTimerRef = useRef<Record<string, number>>({});
+
   const setItemResult = (key: string, result: "PASS" | "FAIL") => {
+    window.clearTimeout(noteTimerRef.current[key]);
     const prev = answers[key];
     if (prev?.result === result) {
-      setAnswers((curr) => {
-        const next = { ...curr };
-        delete next[key];
-        return next;
-      });
+      const nextAnswers = { ...answers };
+      delete nextAnswers[key];
+      delete lastSavedNotesRef.current[key];
+      setAnswers(nextAnswers);
       setFieldErrors((curr) => {
         const next = { ...curr };
         delete next[key];
         return next;
       });
-      enqueueSave([{ item_key: key, result: null, note: null }]);
+      const hasContent =
+        Object.keys(nextAnswers).length > 0 || photos.length > 0 || remarks.trim().length > 0;
+      if (!hasContent) {
+        discardIfEmptyInQueue();
+      } else {
+        enqueueSave([{ item_key: key, result: null, note: null }]);
+      }
       return;
     }
     const nextNote = result === "PASS" ? "" : (prev?.note || "");
+    const trimmedNote = nextNote.trim();
+    lastSavedNotesRef.current[key] = trimmedNote;
     setAnswers((curr) => ({ ...curr, [key]: { result, note: nextNote } }));
     setFieldErrors((curr) => {
       if (!curr[key]) return curr;
@@ -484,10 +536,9 @@ function DraftEditor({
       delete next[key];
       return next;
     });
-    enqueueSave([{ item_key: key, result, note: nextNote || null }]);
+    enqueueSave([{ item_key: key, result, note: trimmedNote || null }]);
   };
 
-  const noteTimerRef = useRef<Record<string, number>>({});
   const setItemNote = (key: string, note: string) => {
     const curr = answers[key];
     if (!curr) return;
@@ -502,7 +553,10 @@ function DraftEditor({
     }
     window.clearTimeout(noteTimerRef.current[key]);
     noteTimerRef.current[key] = window.setTimeout(() => {
-      enqueueSave([{ item_key: key, result: curr.result, note: note || null }]);
+      const trimmed = note.trim();
+      if (trimmed === (lastSavedNotesRef.current[key] || "")) return;
+      lastSavedNotesRef.current[key] = trimmed;
+      enqueueSave([{ item_key: key, result: curr.result, note: trimmed || null }]);
     }, 450);
   };
 
@@ -620,8 +674,12 @@ function DraftEditor({
         { method: "DELETE" },
       );
       versionRef.current = res.version;
-      setPhotos((curr) => curr.filter((p) => p.id !== photoId));
+      const remainingPhotos = photos.filter((p) => p.id !== photoId);
+      setPhotos(remainingPhotos);
       removePhotoFromMap(photoId);
+      if (Object.keys(answers).length === 0 && remainingPhotos.length === 0 && !remarks.trim()) {
+        discardIfEmptyInQueue();
+      }
     } catch (err) {
       setError(err instanceof ApiError ? err.message : "Could not remove photo.");
     }
@@ -744,44 +802,67 @@ function DraftEditor({
   };
 
   const handleDiscard = async () => {
+    if (discarding) return;
+    setConfirmDiscard(false);
+    setDiscarding(true);
+    setError(null);
+    Object.values(noteTimerRef.current).forEach((t) => window.clearTimeout(t));
+    await saveQueueRef.current;
     const activeId = draftIdRef.current;
     if (!activeId) {
       try { localStorage.removeItem(storageKey); } catch { /* ignore */ }
+      setDiscarding(false);
       onDiscarded();
       return;
     }
     try {
       await apiJson(`/inspections/${activeId}/discard`, "POST", { reason: "Discarded by supervisor" });
+      draftIdRef.current = null;
+      qc.removeQueries({ queryKey: ["inspection", activeId] });
       try { localStorage.removeItem(storageKey); } catch { /* ignore */ }
       onDiscarded();
     } catch (err) {
       setError(err instanceof ApiError ? err.message : "Could not discard draft.");
+      window.scrollTo({ top: 0, behavior: "smooth" });
+    } finally {
+      setDiscarding(false);
     }
   };
 
   const handleConfirmReset = () => {
     if (!resetTarget) return;
     if (resetTarget.scope === "ALL") {
+      Object.values(noteTimerRef.current).forEach((t) => window.clearTimeout(t));
       const toClear = items
         .filter((it) => answers[it.item_key])
         .map((it) => ({ item_key: it.item_key, result: null, note: null }));
       setAnswers({});
       setRemarks("");
       setFieldErrors({});
-      enqueueSave(toClear, "");
+      lastSavedRemarksRef.current = "";
+      lastSavedNotesRef.current = {};
+      if (photos.length === 0) {
+        discardIfEmptyInQueue();
+      } else {
+        enqueueSave(toClear, "");
+      }
     } else {
       const { itemKey } = resetTarget;
-      setAnswers((curr) => {
-        const next = { ...curr };
-        delete next[itemKey];
-        return next;
-      });
+      window.clearTimeout(noteTimerRef.current[itemKey]);
+      const nextAnswers = { ...answers };
+      delete nextAnswers[itemKey];
+      delete lastSavedNotesRef.current[itemKey];
+      setAnswers(nextAnswers);
       setFieldErrors((curr) => {
         const next = { ...curr };
         delete next[itemKey];
         return next;
       });
-      enqueueSave([{ item_key: itemKey, result: null, note: null }]);
+      if (Object.keys(nextAnswers).length === 0 && photos.length === 0 && !remarks.trim()) {
+        discardIfEmptyInQueue();
+      } else {
+        enqueueSave([{ item_key: itemKey, result: null, note: null }]);
+      }
     }
     setResetTarget(null);
   };
@@ -813,9 +894,10 @@ function DraftEditor({
             <button
               type="button"
               className="btn btn-danger btn-sm"
+              disabled={discarding || submitting || uploading}
               onClick={() => setConfirmDiscard(true)}
             >
-              Discard
+              {discarding ? "Discarding..." : "Discard"}
             </button>
           </div>
         </div>
@@ -1061,7 +1143,16 @@ function DraftEditor({
             placeholder="Add any overall remarks or notes..."
             value={remarks}
             onChange={(e) => setRemarks(e.target.value)}
-            onBlur={() => enqueueSave([], remarks)}
+            onBlur={() => {
+              const trimmed = remarks.trim();
+              if (trimmed === lastSavedRemarksRef.current) return;
+              lastSavedRemarksRef.current = trimmed;
+              if (Object.keys(answers).length === 0 && photos.length === 0 && !trimmed) {
+                discardIfEmptyInQueue();
+              } else {
+                enqueueSave([], trimmed);
+              }
+            }}
           />
           {activePhotoRequirements.length > 0 && (
             <div className="stack" style={{ gap: "0.35rem" }}>

@@ -2,7 +2,7 @@ import { useState, type FormEvent } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link } from "react-router-dom";
 import { apiFetch, apiJson, ApiError } from "../../lib/api";
-import { ErrorBanner, LoadingState } from "../../components/Ui";
+import { ErrorBanner, fmtTimeOnly, LoadingState, Time12Input } from "../../components/Ui";
 
 interface Property {
   id: string;
@@ -93,9 +93,11 @@ export function PropertiesPage() {
           <h1>Properties</h1>
           <p>Manage hotels, serviced apartments, verified recipients, and supervisor access.</p>
         </div>
-        <button type="button" className="btn btn-primary" onClick={() => setShowCreate((s) => !s)}>
-          {showCreate ? "Close form" : "Add property"}
-        </button>
+        <div className="admin-header-controls">
+          <button type="button" className="btn btn-primary" onClick={() => setShowCreate((s) => !s)}>
+            {showCreate ? "Close form" : "Add property"}
+          </button>
+        </div>
       </div>
 
       <ErrorBanner message={error} />
@@ -125,12 +127,17 @@ export function PropertiesPage() {
               <input id="p-addr" className="input" value={form.address} onChange={(e) => setForm({ ...form, address: e.target.value })} />
             </div>
           </div>
-          <div className="field" style={{ maxWidth: 260 }}>
+          <div className="field" style={{ maxWidth: 300 }}>
             <label htmlFor="p-send">Daily dispatch time</label>
-            <input id="p-send" className="input" type="time" required value={form.send_at_local} onChange={(e) => setForm({ ...form, send_at_local: e.target.value })} />
-            <span className="small muted">Next morning ({form.timezone || "local time"})</span>
+            <Time12Input
+              id="p-send"
+              value={form.send_at_local}
+              onChange={(next24h) => setForm({ ...form, send_at_local: next24h })}
+              labelPrefix="Daily dispatch time"
+            />
+            <span className="small muted">Next morning ({form.timezone || "local time"}) · {fmtTimeOnly(form.send_at_local)}</span>
           </div>
-          <div className="row">
+          <div className="form-submit-row">
             <button type="submit" className="btn btn-primary" disabled={createMut.isPending}>
               {createMut.isPending ? "Creating..." : "Create property"}
             </button>
@@ -138,8 +145,8 @@ export function PropertiesPage() {
         </form>
       )}
 
-      <div className="table-wrap">
-        <table>
+      <div className="table-wrap responsive-table-wrap">
+        <table className="responsive-table">
           <thead>
             <tr>
               <th>Property</th>
@@ -151,22 +158,26 @@ export function PropertiesPage() {
             </tr>
           </thead>
           <tbody>
-            {properties.map((p) => (
+            {properties.length === 0 ? (
+              <tr>
+                <td colSpan={6} className="muted">No properties created yet.</td>
+              </tr>
+            ) : properties.map((p) => (
               <tr key={p.id}>
-                <td>
+                <td data-label="Property" className="responsive-cell-primary">
                   <strong>{p.name}</strong>
                   <div className="small muted">{p.address || "No address"}</div>
                 </td>
-                <td>{p.kind === "HOTEL" ? "Hotel" : "Service Apartment"}</td>
-                <td>{p.timezone}</td>
-                <td>{p.send_at_local}</td>
-                <td>
+                <td data-label="Type">{p.kind === "HOTEL" ? "Hotel" : "Service Apartment"}</td>
+                <td data-label="Time zone">{p.timezone}</td>
+                <td data-label="Dispatch">{fmtTimeOnly(p.send_at_local)}</td>
+                <td data-label="Auto mail">
                   <span className={`badge ${p.reports_enabled ? "badge-ok" : "badge-muted"}`}>
                     {p.reports_enabled ? "Enabled" : "Off"}
                   </span>
                 </td>
-                <td>
-                  <div className="row">
+                <td data-label="Actions" className="responsive-cell-actions">
+                  <div className="responsive-actions">
                     <Link className="btn btn-sm" to={`/admin/properties/${p.id}/rooms`}>Rooms</Link>
                     <button type="button" className="btn btn-sm" onClick={() => setSelectedProp(p)}>
                       Edit / Configure
@@ -323,10 +334,15 @@ function PropertyConfigPanel({
           <input id="cfg-addr" className="input" value={address} onChange={(e) => setAddress(e.target.value)} />
         </div>
       </div>
-      <div className="field" style={{ maxWidth: 260 }}>
+      <div className="field" style={{ maxWidth: 300 }}>
         <label htmlFor="cfg-send">Daily dispatch time</label>
-        <input id="cfg-send" className="input" type="time" value={sendAt} onChange={(e) => setSendAt(e.target.value)} />
-        <span className="small muted">Next morning ({timezone})</span>
+        <Time12Input
+          id="cfg-send"
+          value={sendAt}
+          onChange={setSendAt}
+          labelPrefix="Edit daily dispatch time"
+        />
+        <span className="small muted">Next morning ({timezone}) · {fmtTimeOnly(sendAt)}</span>
       </div>
       <div className="row">
         <label className="row small" style={{ cursor: "pointer" }}>

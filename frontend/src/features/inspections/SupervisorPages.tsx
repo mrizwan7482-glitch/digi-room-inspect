@@ -135,6 +135,20 @@ export function SupervisorPropertiesPage() {
   );
 }
 
+function getAvailableExcludeSubs(item: RosterItem): string[] {
+  const beds = item.features?.bedrooms || 1;
+  const configuredSubs = (item.features?.sub_rooms || []).filter(Boolean);
+  const allSubs = configuredSubs.length > 0
+    ? configuredSubs
+    : beds > 1
+      ? Array.from({ length: beds }, (_, i) => `Room ${i + 1}`)
+      : [];
+  const alreadyExcluded = new Set(
+    (item.excluded_sub_rooms || []).map((e) => e.sub_room.toUpperCase()),
+  );
+  return allSubs.filter((s) => !alreadyExcluded.has(s.toUpperCase()));
+}
+
 export function SupervisorTodayPage() {
   const { propertyId = "" } = useParams();
   const navigate = useNavigate();
@@ -147,10 +161,12 @@ export function SupervisorTodayPage() {
   const [expandedFloors, setExpandedFloors] = useState<Set<string>>(() => new Set());
   const [showAll, setShowAll] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [recheckTarget, setRecheckTarget] = useState<RosterItem | null>(null);
   const [discardTarget, setDiscardTarget] = useState<{ id: string; label: string } | null>(null);
   const [excludeTarget, setExcludeTarget] = useState<RosterItem | null>(null);
-  const [excludeScope, setExcludeScope] = useState("ALL");
+  const [excludeSelectedSubs, setExcludeSelectedSubs] = useState<string[]>([]);
   const [excludeReason, setExcludeReason] = useState("");
+  const [excludeModalError, setExcludeModalError] = useState<string | null>(null);
   const [restoreTarget, setRestoreTarget] = useState<RosterItem | null>(null);
   const [restoreSelected, setRestoreSelected] = useState<string[]>([]);
   const [bulkOpen, setBulkOpen] = useState(false);
@@ -158,6 +174,7 @@ export function SupervisorTodayPage() {
   const [bulkSubSelected, setBulkSubSelected] = useState<Record<string, string[]>>({});
   const [bulkExpanded, setBulkExpanded] = useState<Record<string, boolean>>({});
   const [bulkReason, setBulkReason] = useState("");
+  const [bulkModalError, setBulkModalError] = useState<string | null>(null);
   const [selectedDate, setSelectedDate] = useState("");
   const [todayWorkDate, setTodayWorkDate] = useState("");
   const [downloadingPdf, setDownloadingPdf] = useState(false);
@@ -204,6 +221,11 @@ export function SupervisorTodayPage() {
   const effectivePdfDate = selectedDate || rosterData?.work_date || maxPdfDate;
   const isPastDate = Boolean(effectivePdfDate && maxPdfDate && effectivePdfDate < maxPdfDate);
 
+  const navigateToInspect = (item: RosterItem) => {
+    qc.removeQueries({ queryKey: ["inspection-preview", propertyId, item.id] });
+    navigate(`/app/properties/${propertyId}/inspect/${item.id}`);
+  };
+
   const startOrResume = (item: RosterItem) => {
     if (isPastDate) return;
     setError(null);
@@ -215,19 +237,19 @@ export function SupervisorTodayPage() {
       setError(`Inspection in progress by ${item.active_draft.supervisor_name}.`);
       return;
     }
-    navigate(`/app/properties/${propertyId}/inspect/${item.id}`);
+    if (!item.open_issue && item.status === "APPROVED") {
+      setRecheckTarget(item);
+      return;
+    }
+    navigateToInspect(item);
   };
 
   const excludeMut = useMutation({
-    mutationFn: () =>
-      apiJson(`/properties/${propertyId}/roster/${excludeTarget!.id}`, "PATCH",
-        excludeScope === "ALL"
-          ? { excluded: true, exclusion_reason: excludeReason.trim() }
-          : { exclude_sub_rooms: [excludeScope], exclusion_reason: excludeReason.trim() },
-      ),
+    mutationFn: (body: Record<string, unknown>) =>
+      apiJson(`/properties/${propertyId}/roster/${excludeTarget!.id}`, "PATCH", body),
     onSuccess: () => {
       setExcludeTarget(null);
-      setExcludeScope("ALL");
+      setExcludeSelectedSubs([]);
       setExcludeReason("");
       setError(null);
       qc.invalidateQueries({ queryKey: ["roster", propertyId] });
@@ -235,6 +257,7 @@ export function SupervisorTodayPage() {
     },
     onError: (err) => {
       setExcludeTarget(null);
+      setExcludeSelectedSubs([]);
       setError(err instanceof ApiError ? err.message : "Could not exclude room.");
     },
   });
@@ -655,6 +678,7 @@ export function SupervisorTodayPage() {
               setBulkSubSelected({});
               setBulkExpanded({});
               setBulkReason("");
+              setBulkModalError(null);
               setBulkOpen(true);
             }}
           >
@@ -850,8 +874,9 @@ export function SupervisorTodayPage() {
                               onClick={() => {
                                 if (isPastDate) return;
                                 setExcludeTarget(item);
-                                setExcludeScope("ALL");
+                                setExcludeSelectedSubs([]);
                                 setExcludeReason("");
+                                setExcludeModalError(null);
                               }}
                             >
                               Exclude
@@ -939,167 +964,156 @@ export function SupervisorTodayPage() {
             setBulkSubSelected({});
             setBulkExpanded({});
             setBulkReason("");
+            setBulkModalError(null);
           }}
           onConfirm={() => {
             if (totalSelectedCount === 0) {
-              setError("Select at least one room to exclude.");
+              setBulkModalError("Select at least one room to exclude.");
               return;
             }
             if (!bulkReason.trim()) {
-              setError("Please provide a reason before excluding rooms.");
+              setBulkModalError("Please provide a reason before excluding rooms.");
               return;
             }
+            setBulkModalError(null);
             bulkExcludeMut.mutate();
           }}
         >
           <div className="stack" style={{ gap: "0.65rem" }}>
-            <div className="row-between">
-              <strong className="small">Pending rooms ({totalSelectedCount}/{bulkCandidates.length} selected)</strong>
-              <div className="row" style={{ gap: "0.4rem" }}>
-                <button
-                  type="button"
-                  className="btn btn-sm"
-                  onClick={() => {
-                    setBulkSelected(bulkCandidates.map((r) => r.id));
-                    setBulkSubSelected({});
-                  }}
-                >
-                  Select all
-                </button>
-                <button
-                  type="button"
-                  className="btn btn-sm"
-                  onClick={() => {
-                    setBulkSelected([]);
-                    setBulkSubSelected({});
-                  }}
-                >
-                  Clear
-                </button>
+            <ErrorBanner message={bulkModalError} />
+            <div className="subroom-picker-box">
+              <div className="subroom-picker-head">
+                <strong className="small">Pending rooms ({totalSelectedCount}/{bulkCandidates.length} selected)</strong>
+                <div className="row" style={{ gap: "0.35rem" }}>
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    onClick={() => {
+                      setBulkSelected(bulkCandidates.map((r) => r.id));
+                      setBulkSubSelected({});
+                      setBulkModalError(null);
+                    }}
+                  >
+                    Select all
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    disabled={totalSelectedCount === 0}
+                    onClick={() => {
+                      setBulkSelected([]);
+                      setBulkSubSelected({});
+                    }}
+                  >
+                    Clear
+                  </button>
+                </div>
               </div>
-            </div>
-            <div
-              className="stack"
-              style={{
-                maxHeight: 210,
-                overflowY: "auto",
-                border: "1px solid var(--border)",
-                borderRadius: "var(--radius-sm)",
-                padding: "0.5rem",
-                gap: "0.35rem",
-              }}
-            >
-              {bulkCandidates.map((r) => {
-                const wholeChecked = bulkSelected.includes(r.id);
-                const beds = r.features?.bedrooms || 1;
-                const configuredSubs = (r.features?.sub_rooms || []).filter(Boolean);
-                const allSubs = configuredSubs.length > 0
-                  ? configuredSubs
-                  : beds > 1
-                    ? Array.from({ length: beds }, (_, i) => `Room ${i + 1}`)
-                    : [];
-                const alreadyExcluded = new Set(
-                  (r.excluded_sub_rooms || []).map((e) => e.sub_room.toUpperCase()),
-                );
-                const availableSubs = allSubs.filter((s) => !alreadyExcluded.has(s.toUpperCase()));
-                const rowSubs = bulkSubSelected[r.id] || [];
-                const isExpanded = Boolean(bulkExpanded[r.id]);
+              <div className="bulk-room-list">
+                {bulkCandidates.map((r) => {
+                  const wholeChecked = bulkSelected.includes(r.id);
+                  const availableSubs = getAvailableExcludeSubs(r);
+                  const rowSubs = bulkSubSelected[r.id] || [];
+                  const isExpanded = Boolean(bulkExpanded[r.id]);
+                  const hasSelection = wholeChecked || rowSubs.length > 0;
 
-                return (
-                  <div key={r.id} className="stack" style={{ gap: "0.25rem" }}>
-                    <div className="row-between" style={{ gap: "0.5rem", alignItems: "flex-start" }}>
-                      <label
-                        className="row small"
-                        style={{
-                          cursor: "pointer",
-                          flex: 1,
-                          minWidth: 0,
-                          flexWrap: "nowrap",
-                          alignItems: "flex-start",
-                          gap: "0.5rem",
-                        }}
-                      >
-                        <input
-                          type="checkbox"
-                          style={{ flexShrink: 0, marginTop: "0.18rem" }}
-                          checked={wholeChecked}
-                          onChange={() => {
-                            if (wholeChecked) {
-                              setBulkSelected((curr) => curr.filter((x) => x !== r.id));
-                            } else {
-                              setBulkSelected((curr) => [...curr, r.id]);
-                              setBulkSubSelected((curr) => {
-                                const next = { ...curr };
-                                delete next[r.id];
-                                return next;
-                              });
-                            }
+                  return (
+                    <div key={r.id} className={`bulk-room-row${hasSelection ? " selected" : ""}`}>
+                      <div className="row-between" style={{ gap: "0.5rem", alignItems: "center" }}>
+                        <label
+                          className="row small"
+                          style={{
+                            cursor: "pointer",
+                            flex: 1,
+                            minWidth: 0,
+                            flexWrap: "nowrap",
+                            alignItems: "flex-start",
+                            gap: "0.5rem",
                           }}
-                        />
-                        <span style={{ flex: 1, minWidth: 0, lineHeight: 1.35 }}>
-                          <strong>{r.room_number}</strong> · Floor {r.floor} · {r.room_type_label}
-                          {!wholeChecked && rowSubs.length > 0 && (
-                            <span className="muted"> ({rowSubs.join(", ")})</span>
-                          )}
-                        </span>
-                      </label>
-                      {availableSubs.length > 0 && (
-                        <button
-                          type="button"
-                          className="btn btn-ghost btn-sm"
-                          aria-label={`Show individual rooms for ${r.room_number}`}
-                          aria-expanded={isExpanded}
-                          style={{ minHeight: 28, padding: "0.15rem 0.4rem" }}
-                          onClick={() =>
-                            setBulkExpanded((curr) => ({ ...curr, [r.id]: !curr[r.id] }))
-                          }
                         >
-                          {isExpanded ? <ChevronUp size={16} /> : <ChevronDown size={16} />}
-                        </button>
+                          <input
+                            type="checkbox"
+                            style={{ flexShrink: 0, marginTop: "0.18rem", width: 16, height: 16 }}
+                            checked={wholeChecked}
+                            onChange={() => {
+                              setBulkModalError(null);
+                              if (wholeChecked) {
+                                setBulkSelected((curr) => curr.filter((x) => x !== r.id));
+                              } else {
+                                setBulkSelected((curr) => [...curr, r.id]);
+                                setBulkSubSelected((curr) => {
+                                  const next = { ...curr };
+                                  delete next[r.id];
+                                  return next;
+                                });
+                              }
+                            }}
+                          />
+                          <span style={{ flex: 1, minWidth: 0, lineHeight: 1.35 }}>
+                            <strong>{r.room_number}</strong> · Floor {r.floor} · {r.room_type_label}
+                            {!wholeChecked && rowSubs.length > 0 && (
+                              <span className="muted"> ({rowSubs.join(", ")})</span>
+                            )}
+                          </span>
+                        </label>
+                        {availableSubs.length > 0 && (
+                          <button
+                            type="button"
+                            className="btn btn-ghost btn-sm"
+                            aria-label={`Show individual rooms for ${r.room_number}`}
+                            aria-expanded={isExpanded}
+                            style={{ minHeight: 32, padding: "0.15rem 0.45rem" }}
+                            onClick={() =>
+                              setBulkExpanded((curr) => ({ ...curr, [r.id]: !curr[r.id] }))
+                            }
+                          >
+                            {isExpanded ? <ChevronUp size={16} /> : <ChevronDown size={16} />}
+                          </button>
+                        )}
+                      </div>
+                      {isExpanded && availableSubs.length > 0 && (
+                        <div className="subroom-picker-grid">
+                          {availableSubs.map((sub) => {
+                            const subChecked = wholeChecked || rowSubs.includes(sub);
+                            return (
+                              <label key={sub} className={`subroom-chip${subChecked ? " selected" : ""}`}>
+                                <input
+                                  type="checkbox"
+                                  checked={subChecked}
+                                  onChange={() => {
+                                    setBulkModalError(null);
+                                    if (wholeChecked) {
+                                      // Switching from whole-flat to individual: keep all except this toggled sub-room
+                                      const remaining = availableSubs.filter((s) => s !== sub);
+                                      setBulkSelected((curr) => curr.filter((x) => x !== r.id));
+                                      setBulkSubSelected((curr) => ({ ...curr, [r.id]: remaining }));
+                                      return;
+                                    }
+                                    const nextSubs = rowSubs.includes(sub)
+                                      ? rowSubs.filter((s) => s !== sub)
+                                      : [...rowSubs, sub];
+                                    if (nextSubs.length === availableSubs.length) {
+                                      setBulkSelected((curr) => (curr.includes(r.id) ? curr : [...curr, r.id]));
+                                      setBulkSubSelected((curr) => {
+                                        const next = { ...curr };
+                                        delete next[r.id];
+                                        return next;
+                                      });
+                                    } else {
+                                      setBulkSubSelected((curr) => ({ ...curr, [r.id]: nextSubs }));
+                                    }
+                                  }}
+                                />
+                                <span>{sub}</span>
+                              </label>
+                            );
+                          })}
+                        </div>
                       )}
                     </div>
-                    {isExpanded && availableSubs.length > 0 && (
-                      <div className="stack" style={{ paddingLeft: "1.6rem", gap: "0.25rem" }}>
-                        {availableSubs.map((sub) => {
-                          const subChecked = wholeChecked || rowSubs.includes(sub);
-                          return (
-                            <label key={sub} className="row small" style={{ cursor: "pointer", flexWrap: "nowrap", alignItems: "center", gap: "0.45rem" }}>
-                              <input
-                                type="checkbox"
-                                style={{ flexShrink: 0 }}
-                                checked={subChecked}
-                                onChange={() => {
-                                  if (wholeChecked) {
-                                    // Switching from whole-flat to individual: keep all except this toggled sub-room
-                                    const remaining = availableSubs.filter((s) => s !== sub);
-                                    setBulkSelected((curr) => curr.filter((x) => x !== r.id));
-                                    setBulkSubSelected((curr) => ({ ...curr, [r.id]: remaining }));
-                                    return;
-                                  }
-                                  const nextSubs = rowSubs.includes(sub)
-                                    ? rowSubs.filter((s) => s !== sub)
-                                    : [...rowSubs, sub];
-                                  if (nextSubs.length === availableSubs.length) {
-                                    setBulkSelected((curr) => (curr.includes(r.id) ? curr : [...curr, r.id]));
-                                    setBulkSubSelected((curr) => {
-                                      const next = { ...curr };
-                                      delete next[r.id];
-                                      return next;
-                                    });
-                                  } else {
-                                    setBulkSubSelected((curr) => ({ ...curr, [r.id]: nextSubs }));
-                                  }
-                                }}
-                              />
-                              <span>{sub}</span>
-                            </label>
-                          );
-                        })}
-                      </div>
-                    )}
-                  </div>
-                );
-              })}
+                  );
+                })}
+              </div>
             </div>
             <div className="stack" style={{ gap: "0.35rem" }}>
               <label htmlFor="bulk-exclude-reason" className="small" style={{ fontWeight: 600 }}>
@@ -1111,7 +1125,10 @@ export function SupervisorTodayPage() {
                     key={preset}
                     type="button"
                     className="btn btn-sm"
-                    onClick={() => setBulkReason(preset)}
+                    onClick={() => {
+                      setBulkReason(preset);
+                      setBulkModalError(null);
+                    }}
                   >
                     {preset}
                   </button>
@@ -1122,7 +1139,10 @@ export function SupervisorTodayPage() {
                 className="textarea"
                 placeholder="e.g. Stayover"
                 value={bulkReason}
-                onChange={(e) => setBulkReason(e.target.value)}
+                onChange={(e) => {
+                  setBulkReason(e.target.value);
+                  if (bulkModalError) setBulkModalError(null);
+                }}
               />
             </div>
           </div>
@@ -1223,54 +1243,104 @@ export function SupervisorTodayPage() {
       })()}
 
       {excludeTarget && (() => {
-        const beds = excludeTarget.features?.bedrooms || 1;
-        const configuredSubs = (excludeTarget.features?.sub_rooms || []).filter(Boolean);
-        const allSubs = configuredSubs.length > 0
-          ? configuredSubs
-          : beds > 1
-            ? Array.from({ length: beds }, (_, i) => `Room ${i + 1}`)
-            : [];
-        const alreadyExcluded = new Set(
-          (excludeTarget.excluded_sub_rooms || []).map((e) => e.sub_room.toUpperCase()),
-        );
-        const availableSubs = allSubs.filter((s) => !alreadyExcluded.has(s.toUpperCase()));
+        const availableSubs = getAvailableExcludeSubs(excludeTarget);
+        const alreadyCount = (excludeTarget.excluded_sub_rooms || []).length;
+        const isWholeFlat =
+          availableSubs.length === 0 ||
+          (alreadyCount === 0 && excludeSelectedSubs.length >= availableSubs.length);
 
         return (
           <ConfirmModal
             title={`Exclude Room ${excludeTarget.room_number}`}
             body={
               availableSubs.length > 0
-                ? "Exclude the whole flat or choose a single checked-in room while keeping the rest open."
+                ? "Select one or more rooms to exclude today, or tap Select all to exclude the whole flat."
                 : "Provide a clear reason for excluding this room today. It will be recorded in the daily report."
             }
-            confirmLabel={excludeScope === "ALL" ? "Exclude room" : `Exclude ${excludeScope}`}
+            confirmLabel={
+              isWholeFlat
+                ? "Exclude room"
+                : excludeSelectedSubs.length > 0
+                  ? `Exclude ${excludeSelectedSubs.length} room(s)`
+                  : "Exclude selected"
+            }
             danger
-            onCancel={() => { setExcludeTarget(null); setExcludeScope("ALL"); setExcludeReason(""); }}
+            onCancel={() => {
+              setExcludeTarget(null);
+              setExcludeSelectedSubs([]);
+              setExcludeReason("");
+              setExcludeModalError(null);
+            }}
             onConfirm={() => {
-              if (!excludeReason.trim()) {
-                setError("Please provide a reason before excluding a room.");
+              if (availableSubs.length > 0 && excludeSelectedSubs.length === 0) {
+                setExcludeModalError("Select at least one room to exclude.");
                 return;
               }
-              excludeMut.mutate();
+              if (!excludeReason.trim()) {
+                setExcludeModalError("Please provide a reason before excluding a room.");
+                return;
+              }
+              setExcludeModalError(null);
+              const reason = excludeReason.trim();
+              if (isWholeFlat) {
+                excludeMut.mutate({ excluded: true, exclusion_reason: reason });
+              } else {
+                excludeMut.mutate({ exclude_sub_rooms: excludeSelectedSubs, exclusion_reason: reason });
+              }
             }}
           >
-            <div className="stack" style={{ gap: "0.6rem" }}>
+            <div className="stack" style={{ gap: "0.65rem" }}>
+              <ErrorBanner message={excludeModalError} />
               {availableSubs.length > 0 && (
-                <div className="field">
-                  <label htmlFor="sup-exclude-scope">Which part to exclude?</label>
-                  <select
-                    id="sup-exclude-scope"
-                    className="select"
-                    value={excludeScope}
-                    onChange={(e) => setExcludeScope(e.target.value)}
-                  >
-                    <option value="ALL">Whole flat (all rooms)</option>
-                    {availableSubs.map((sub) => (
-                      <option key={sub} value={sub}>
-                        {sub} only
-                      </option>
-                    ))}
-                  </select>
+                <div className="subroom-picker-box">
+                  <div className="subroom-picker-head">
+                    <strong className="small">
+                      Which part to exclude? ({excludeSelectedSubs.length}/{availableSubs.length} selected)
+                    </strong>
+                    <div className="row" style={{ gap: "0.35rem" }}>
+                      <button
+                        type="button"
+                        className="btn btn-sm"
+                        onClick={() => {
+                          setExcludeSelectedSubs(availableSubs);
+                          setExcludeModalError(null);
+                        }}
+                      >
+                        Select all
+                      </button>
+                      <button
+                        type="button"
+                        className="btn btn-sm"
+                        disabled={excludeSelectedSubs.length === 0}
+                        onClick={() => setExcludeSelectedSubs([])}
+                      >
+                        Clear
+                      </button>
+                    </div>
+                  </div>
+                  <div className="subroom-picker-grid">
+                    {availableSubs.map((sub) => {
+                      const checked = excludeSelectedSubs.includes(sub);
+                      return (
+                        <label
+                          key={sub}
+                          className={`subroom-chip${checked ? " selected" : ""}`}
+                        >
+                          <input
+                            type="checkbox"
+                            checked={checked}
+                            onChange={() => {
+                              setExcludeModalError(null);
+                              setExcludeSelectedSubs((curr) =>
+                                checked ? curr.filter((s) => s !== sub) : [...curr, sub],
+                              );
+                            }}
+                          />
+                          <span>{sub}</span>
+                        </label>
+                      );
+                    })}
+                  </div>
                 </div>
               )}
               <div className="field">
@@ -1281,7 +1351,10 @@ export function SupervisorTodayPage() {
                       key={preset}
                       type="button"
                       className="btn btn-sm"
-                      onClick={() => setExcludeReason(preset)}
+                      onClick={() => {
+                        setExcludeReason(preset);
+                        setExcludeModalError(null);
+                      }}
                     >
                       {preset}
                     </button>
@@ -1292,13 +1365,30 @@ export function SupervisorTodayPage() {
                   className="textarea"
                   placeholder="e.g. Stayover"
                   value={excludeReason}
-                  onChange={(e) => setExcludeReason(e.target.value)}
+                  onChange={(e) => {
+                    setExcludeReason(e.target.value);
+                    if (excludeModalError) setExcludeModalError(null);
+                  }}
                 />
               </div>
             </div>
           </ConfirmModal>
         );
       })()}
+
+      {recheckTarget && (
+        <ConfirmModal
+          title={`Re-check Room ${recheckTarget.room_number}?`}
+          body="This room is already inspected and Check-in ready. Are you sure you want to start another full inspection?"
+          confirmLabel="Start re-check"
+          onCancel={() => setRecheckTarget(null)}
+          onConfirm={() => {
+            const target = recheckTarget;
+            setRecheckTarget(null);
+            navigateToInspect(target);
+          }}
+        />
+      )}
 
       {discardTarget && (
         <ConfirmModal
