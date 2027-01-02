@@ -40,6 +40,13 @@ from app.models import (
     Shift,
     User,
 )
+from app.services.checklist import (
+    assign_photo_sequence_labels,
+    format_photo_area_type,
+    format_photo_location_label,
+    format_room_sub_rooms,
+    resolve_photo_outcome,
+)
 from app.services.dashboard import compute_property_totals, natural_room_sort_key
 from app.services.email import (
     EmailDeliveryError,
@@ -395,6 +402,7 @@ def build_report_snapshot(db: Session, report: Report) -> dict[str, Any]:
         for r in roster_rows:
             rs = r.room_snapshot or {}
             num = str(rs.get("number", ""))
+            sub_rooms = format_room_sub_rooms(rs)
             wing = rs.get("wing") or None
             floor = str(rs.get("floor", ""))
             rt_label = str(rs.get("room_type_label", ""))
@@ -402,11 +410,19 @@ def build_report_snapshot(db: Session, report: Report) -> dict[str, Any]:
             if r.excluded_at is not None:
                 ex_by = user_map.get(r.excluded_by, "") if r.excluded_by else ""
                 excluded_rooms.append(
-                    {"number": num, "wing": wing, "floor": floor, "reason": r.exclusion_reason, "excluded_by": ex_by}
+                    {
+                        "number": num,
+                        "sub_rooms": sub_rooms,
+                        "wing": wing,
+                        "floor": floor,
+                        "reason": r.exclusion_reason,
+                        "excluded_by": ex_by,
+                    }
                 )
                 rooms_summary.append(
                     {
                         "number": num,
+                        "sub_rooms": sub_rooms,
                         "wing": wing,
                         "floor": floor,
                         "room_type_label": rt_label,
@@ -430,6 +446,7 @@ def build_report_snapshot(db: Session, report: Report) -> dict[str, Any]:
                 rooms_summary.append(
                     {
                         "number": num,
+                        "sub_rooms": sub_rooms,
                         "wing": wing,
                         "floor": floor,
                         "room_type_label": rt_label,
@@ -443,10 +460,11 @@ def build_report_snapshot(db: Session, report: Report) -> dict[str, Any]:
                     }
                 )
             else:
-                pending_rooms.append(num)
+                pending_rooms.append(f"{num} ({', '.join(sub_rooms)})" if sub_rooms else num)
                 rooms_summary.append(
                     {
                         "number": num,
+                        "sub_rooms": sub_rooms,
                         "wing": wing,
                         "floor": floor,
                         "room_type_label": rt_label,
@@ -462,12 +480,14 @@ def build_report_snapshot(db: Session, report: Report) -> dict[str, Any]:
         for _room_id, r_visits in visits_by_room.items():
             latest = r_visits[-1]
             rs = latest.room_snapshot or {}
+            sub_rooms = format_room_sub_rooms(rs)
             ans_list = answers_by_visit[latest.id]
             failed = [a for a in ans_list if a.result == "FAIL"]
             short_note = (failed[0].note or "")[:120] if failed else (latest.remarks or "")[:120]
             rooms_summary.append(
                 {
                     "number": str(rs.get("number", "")),
+                    "sub_rooms": sub_rooms,
                     "wing": rs.get("wing") or None,
                     "floor": str(rs.get("floor", "")),
                     "room_type_label": str(rs.get("room_type_label", "")),
@@ -508,24 +528,40 @@ def build_report_snapshot(db: Session, report: Report) -> dict[str, Any]:
                     "note": ans.note if ans else None,
                 }
             )
-        photos_data = [
-            {
-                "id": str(p.id),
-                "view_code": p.view_code,
-                "thumb_key": p.thumb_key,
-                "storage_key": p.storage_key,
-                "width": p.width,
-                "height": p.height,
-                "received_at_local": _fmt_local(p.received_at, prop.timezone),
-            }
-            for p in photos_by_visit[v.id]
-        ]
+        photos_data = []
+        for p in photos_by_visit[v.id]:
+            p_outcome, p_defect_note = resolve_photo_outcome(
+                v.checklist_snapshot,
+                answers_by_visit[v.id],
+                p.view_code,
+                p.area_label,
+            )
+            photos_data.append(
+                {
+                    "id": str(p.id),
+                    "view_code": p.view_code,
+                    "area_label": p.area_label,
+                    "area_type": format_photo_area_type(p.view_code, p.area_label),
+                    "display_label": format_photo_location_label(rs, p.view_code, p.area_label),
+                    "outcome_status": p_outcome,
+                    "defect_note": p_defect_note,
+                    "thumb_key": p.thumb_key,
+                    "storage_key": p.storage_key,
+                    "width": p.width,
+                    "height": p.height,
+                    "received_at_local": _fmt_local(p.received_at, prop.timezone),
+                }
+            )
+        seq_labels = assign_photo_sequence_labels([str(pd["display_label"]) for pd in photos_data])
+        for pd, lbl in zip(photos_data, seq_labels, strict=True):
+            pd["display_label"] = lbl
         visit_details.append(
             {
                 "id": str(v.id),
                 "reference": str(v.id)[:8].upper(),
                 "parent_reference": str(v.parent_id)[:8].upper() if v.parent_id else None,
                 "room_number": str(rs.get("number", "")),
+                "sub_rooms": format_room_sub_rooms(rs),
                 "room_type_label": str(rs.get("room_type_label", "")),
                 "supervisor": v.supervisor_name,
                 "outcome": v.outcome,
@@ -564,15 +600,25 @@ def build_report_snapshot(db: Session, report: Report) -> dict[str, Any]:
                 Answer.inspection_id == failed_visit.id, Answer.result == "FAIL"
             )
         ).all()
+        failed_items_map = {
+            it["item_key"]: it for it in (failed_visit.checklist_snapshot or {}).get("items", [])
+        }
         age_hours = round(max(0.0, (cutoff_utc - iss.opened_at).total_seconds() / 3600.0), 1)
         open_issues_snap.append(
             {
                 "room_number": (failed_visit.room_snapshot or {}).get("number", ""),
+                "sub_rooms": format_room_sub_rooms(failed_visit.room_snapshot),
                 "opened_at_local": _fmt_local(iss.opened_at, prop.timezone),
                 "age_hours": age_hours,
                 "supervisor": failed_visit.supervisor_name,
                 "failed_notes": [
-                    {"item_key": a.item_key, "note": a.note or ""} for a in failed_ans
+                    {
+                        "item_key": a.item_key,
+                        "group": failed_items_map.get(a.item_key, {}).get("group", ""),
+                        "label": failed_items_map.get(a.item_key, {}).get("label", a.item_key),
+                        "note": a.note or "",
+                    }
+                    for a in failed_ans
                 ],
             }
         )
@@ -590,6 +636,13 @@ def build_report_snapshot(db: Session, report: Report) -> dict[str, Any]:
             "code": prop.code,
             "name": prop.name,
             "kind": prop.kind,
+            "kind_label": (
+                "Hotel"
+                if prop.kind == "HOTEL"
+                else "Hotel & Service Apartment"
+                if prop.kind == "MIXED"
+                else "Service Apartment"
+            ),
             "timezone": prop.timezone,
         },
         "supervisors": supervisors,
@@ -658,6 +711,12 @@ def _build_report_render_context(snapshot: dict[str, Any]) -> dict[str, Any]:
             pc = dict(p)
             pc["data_b64"] = base64.b64encode(raw).decode("ascii")
             photos_embedded.append(pc)
+        base_labels = [
+            str(pc.get("display_label") or f"{v.get('room_number', '')} · {pc.get('view_code', '')}")
+            for pc in photos_embedded
+        ]
+        for pc, lbl in zip(photos_embedded, assign_photo_sequence_labels(base_labels), strict=True):
+            pc["display_label"] = lbl
         vc["photos"] = photos_embedded
         visits_with_images.append(vc)
 

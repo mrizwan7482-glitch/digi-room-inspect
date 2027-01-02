@@ -231,6 +231,7 @@ class Photo(Base):
     )
     capture_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), nullable=False)
     view_code: Mapped[str] = mapped_column(String(32), nullable=False)
+    area_label: Mapped[str | None] = mapped_column(String(80), nullable=True)
     storage_key: Mapped[str] = mapped_column(String(255), nullable=False)
     thumb_key: Mapped[str] = mapped_column(String(255), nullable=False)
     digest: Mapped[str] = mapped_column(String(64), nullable=False)

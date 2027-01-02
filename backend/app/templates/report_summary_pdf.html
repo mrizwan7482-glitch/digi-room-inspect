@@ -16,7 +16,7 @@
 <body>
   <h1>{{ property.name }} ({{ property.code }})</h1>
   <p>Summary inspection report · <strong>{{ scope_label }}</strong> · {{ property.timezone }}</p>
-  <p style="font-size:8.5pt;color:#64748b;">Report ID: {{ report_id }} · Generated {{ generated_at_local }}</p>
+  <p style="font-size:8.5pt;color:#64748b;">{% if report_id and report_id != 'ON-DEMAND' %}Report ID: {{ report_id }} · {% endif %}Generated {{ generated_at_local }}</p>
 
   <div class="kpi-grid">
     <div class="kpi"><span class="num">{{ totals.due }}</span>Due</div>
@@ -26,8 +26,6 @@
     <div class="kpi"><span class="num">{{ totals.pending }}</span>Pending</div>
     <div class="kpi"><span class="num">{{ totals.excluded }}</span>Excluded</div>
   </div>
-
-  <p>Total submitted visits: <strong>{{ totals.submitted_visits }}</strong> · Open issues at cutoff: <strong>{{ totals.open_issues }}</strong></p>
 
   {% if pending_rooms %}
     <p><strong>Pending rooms:</strong> {{ pending_rooms | join(', ') }}</p>

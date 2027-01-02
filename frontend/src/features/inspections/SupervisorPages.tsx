@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { ChevronDown, ChevronRight, ChevronUp, FileDown } from "lucide-react";
+import { ChevronDown, ChevronRight, ChevronUp, Eye, FileDown } from "lucide-react";
 import { Link, useNavigate, useParams } from "react-router-dom";
 import { apiDownload, apiFetch, apiJson, ApiError } from "../../lib/api";
 import { ConfirmModal, ErrorBanner, fmtDate, LoadingState, StatusBadge, todayIsoDate } from "../../components/Ui";
@@ -807,7 +807,7 @@ export function SupervisorTodayPage() {
                           )}
                         </div>
                         <div
-                          className="row"
+                          className="row room-card-actions"
                           style={{
                             flexWrap: "wrap",
                             gap: "0.5rem",
@@ -831,6 +831,15 @@ export function SupervisorTodayPage() {
                                     ? "Re-check"
                                     : "Inspect"}
                             </button>
+                          )}
+                          {item.latest_inspection && (
+                            <Link
+                              to={`/app/inspections/${item.latest_inspection.id}`}
+                              className="btn btn-sm"
+                              style={{ whiteSpace: "nowrap" }}
+                            >
+                              <Eye size={14} /> View inspection
+                            </Link>
                           )}
                           {item.active_draft?.is_mine && (
                             <button

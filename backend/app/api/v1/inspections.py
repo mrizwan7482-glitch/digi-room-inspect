@@ -56,8 +56,12 @@ from app.services.audit import record_audit
 from app.services.checklist import (
     ALLOWED_VIEW_CODES,
     _group_area_view,
+    assign_photo_sequence_labels,
     expand_checklist,
+    format_photo_area_type,
+    format_photo_location_label,
     get_active_checklist_version,
+    resolve_photo_outcome,
 )
 from app.services.images import process_uploaded_photo
 from app.services.inspections import submit_inspection
@@ -65,6 +69,45 @@ from app.services.roster import ensure_roster_for_date
 from app.services.storage import get_storage
 
 router = APIRouter(tags=["inspections"])
+
+
+def _serialize_photo(
+    insp_id: uuid.UUID,
+    room_snapshot: dict[str, Any] | None,
+    p: Photo,
+    checklist_snapshot: dict[str, Any] | None = None,
+    answers: list[Any] | None = None,
+) -> dict[str, Any]:
+    outcome_status, defect_note = resolve_photo_outcome(
+        checklist_snapshot,
+        answers or [],
+        p.view_code,
+        p.area_label,
+    )
+    return {
+        "id": str(p.id),
+        "capture_id": str(p.capture_id),
+        "view_code": p.view_code,
+        "area_label": p.area_label,
+        "area_type": format_photo_area_type(p.view_code, p.area_label),
+        "display_label": format_photo_location_label(room_snapshot, p.view_code, p.area_label),
+        "outcome_status": outcome_status,
+        "defect_note": defect_note,
+        "width": p.width,
+        "height": p.height,
+        "byte_count": p.byte_count,
+        "state": p.state,
+        "received_at": p.received_at.isoformat(),
+        "url": f"/api/v1/inspections/{insp_id}/photos/{p.id}" if p.state == "READY" else None,
+        "thumb_url": f"/api/v1/inspections/{insp_id}/photos/{p.id}?size=thumb" if p.state == "READY" else None,
+    }
+
+
+def _with_photo_sequence_labels(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    labels = assign_photo_sequence_labels([str(it.get("display_label") or "") for it in items])
+    for it, lbl in zip(items, labels, strict=True):
+        it["display_label"] = lbl
+    return items
 
 
 def _serialize_inspection(db: Session, insp: Inspection, prop: Property) -> dict[str, Any]:
@@ -128,21 +171,12 @@ def _serialize_inspection(db: Session, insp: Inspection, prop: Property) -> dict
             {"item_key": a.item_key, "result": a.result, "note": a.note}
             for a in answers
         ],
-        "photos": [
-            {
-                "id": str(p.id),
-                "capture_id": str(p.capture_id),
-                "view_code": p.view_code,
-                "width": p.width,
-                "height": p.height,
-                "byte_count": p.byte_count,
-                "state": p.state,
-                "received_at": p.received_at.isoformat(),
-                "url": f"/api/v1/inspections/{insp.id}/photos/{p.id}" if p.state == "READY" else None,
-                "thumb_url": f"/api/v1/inspections/{insp.id}/photos/{p.id}?size=thumb" if p.state == "READY" else None,
-            }
-            for p in photos
-        ],
+        "photos": _with_photo_sequence_labels(
+            [
+                _serialize_photo(insp.id, insp.room_snapshot, p, insp.checklist_snapshot, answers)
+                for p in photos
+            ]
+        ),
         "annotations": [
             {
                 "id": str(ann.id),
@@ -765,6 +799,7 @@ def upload_photo(
     capture_id: uuid.UUID = Form(...),
     view_code: str = Form(...),
     version: int = Form(...),
+    area_label: str | None = Form(default=None),
     auth: AuthContext = Depends(require_supervisor_csrf),
     db: Session = Depends(get_db),
 ) -> dict:
@@ -787,26 +822,16 @@ def upload_photo(
     if existing_cap is not None:
         return {
             "version": insp_meta.version,
-            "photo": {
-                "id": str(existing_cap.id),
-                "capture_id": str(existing_cap.capture_id),
-                "view_code": existing_cap.view_code,
-                "width": existing_cap.width,
-                "height": existing_cap.height,
-                "byte_count": existing_cap.byte_count,
-                "state": existing_cap.state,
-                "received_at": existing_cap.received_at.isoformat(),
-                "url": f"/api/v1/inspections/{insp_meta.id}/photos/{existing_cap.id}",
-                "thumb_url": f"/api/v1/inspections/{insp_meta.id}/photos/{existing_cap.id}?size=thumb",
-            },
+            "photo": _serialize_photo(insp_meta.id, insp_meta.room_snapshot, existing_cap),
         }
 
     settings = get_settings()
     raw_bytes = file.file.read(settings.max_photo_bytes + 1)
     received_at = now_utc()
     local_stamp = received_at.astimezone(ZoneInfo(prop.timezone)).strftime("%d/%m/%Y %I:%M %p %Z")
-    room_num = (insp_meta.room_snapshot or {}).get("number", "")
-    watermark = f"{prop.code} · Room {room_num} · {vc} · {local_stamp} · {auth.user.name}"
+    clean_area = " ".join(area_label.split())[:80] if area_label and area_label.strip() else None
+    location_label = format_photo_location_label(insp_meta.room_snapshot, vc, clean_area)
+    watermark = f"{prop.code} · {location_label} · {local_stamp} · {auth.user.name}"
     processed = process_uploaded_photo(raw_bytes, file.content_type, watermark_text=watermark)
 
     storage = get_storage()
@@ -849,6 +874,7 @@ def upload_photo(
             inspection_id=insp.id,
             capture_id=capture_id,
             view_code=vc,
+            area_label=clean_area,
             storage_key=full_key,
             thumb_key=thumb_key,
             digest=processed.digest,
@@ -870,18 +896,7 @@ def upload_photo(
 
     return {
         "version": insp.version,
-        "photo": {
-            "id": str(photo.id),
-            "capture_id": str(photo.capture_id),
-            "view_code": photo.view_code,
-            "width": photo.width,
-            "height": photo.height,
-            "byte_count": photo.byte_count,
-            "state": photo.state,
-            "received_at": photo.received_at.isoformat(),
-            "url": f"/api/v1/inspections/{insp.id}/photos/{photo.id}",
-            "thumb_url": f"/api/v1/inspections/{insp.id}/photos/{photo.id}?size=thumb",
-        },
+        "photo": _serialize_photo(insp.id, insp.room_snapshot, photo),
     }
 
 

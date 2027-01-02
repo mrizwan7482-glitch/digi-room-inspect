@@ -26,6 +26,130 @@ ALLOWED_VIEW_CODES = {
     "DEFECT",
 }
 
+DEFAULT_VIEW_LABELS: dict[str, str] = {
+    "BEDROOM": "Room",
+    "BATHROOM": "Bathroom",
+    "LIVING": "Common hall",
+    "KITCHEN": "Kitchen",
+    "BALCONY": "Balcony",
+    "DEFECT": "Defect / issue",
+    "OVERVIEW": "General / overall",
+}
+
+
+def format_room_sub_rooms(room_snapshot: dict[str, Any] | None) -> list[str]:
+    """Return individual unit/bedroom numbers for multi-room flats (2BHK/3BHK)."""
+    snap = room_snapshot or {}
+    features = snap.get("features") if isinstance(snap.get("features"), dict) else {}
+    sub_rooms = [str(s).strip() for s in (features.get("sub_rooms") or []) if str(s).strip()]
+    if sub_rooms:
+        return sub_rooms
+    try:
+        bedrooms = int(features.get("bedrooms", 1))
+    except (TypeError, ValueError):
+        bedrooms = 1
+    if bedrooms > 1:
+        return [f"Room {i}" for i in range(1, bedrooms + 1)]
+    return []
+
+
+def format_photo_location_label(
+    room_snapshot: dict[str, Any] | None,
+    view_code: str,
+    area_label: str | None = None,
+) -> str:
+    """Format flat/room + specific area/sub-room label for watermarks, UI cards, and PDFs."""
+    snap = room_snapshot or {}
+    room_num = str(snap.get("number") or "").strip()
+    vc = (view_code or "").strip().upper()
+    clean_area = " ".join((area_label or "").split()).strip()
+    area_text = clean_area or DEFAULT_VIEW_LABELS.get(vc, vc or "Photo")
+    if room_num and not area_text.upper().startswith(room_num.upper()):
+        return f"{room_num} · {area_text}"
+    return area_text
+
+
+def assign_photo_sequence_labels(base_labels: list[str]) -> list[str]:
+    """Append -a, -b, ... suffixes only when multiple photos share the same base room/area label."""
+    counts: dict[str, int] = {}
+    for lbl in base_labels:
+        key = " ".join(lbl.split()).lower()
+        counts[key] = counts.get(key, 0) + 1
+    seen: dict[str, int] = {}
+    out: list[str] = []
+    for lbl in base_labels:
+        key = " ".join(lbl.split()).lower()
+        if counts[key] > 1:
+            idx = seen.get(key, 0)
+            seen[key] = idx + 1
+            suffix = chr(ord("a") + idx) if idx < 26 else str(idx + 1)
+            out.append(f"{lbl}-{suffix}")
+        else:
+            out.append(lbl)
+    return out
+
+
+def format_photo_area_type(view_code: str, area_label: str | None = None) -> str:
+    """Return a clean high-level area type badge (Room, Bathroom, Kitchen, Common hall, etc.)."""
+    vc = (view_code or "").strip().upper()
+    clean_area = " ".join((area_label or "").split()).strip()
+    lower = clean_area.lower()
+    if vc == "DEFECT":
+        return "Issue"
+    if lower.startswith("room") or vc == "BEDROOM":
+        return "Room"
+    if lower.startswith("bathroom") or vc == "BATHROOM":
+        return "Bathroom"
+    if lower == "common hall" or vc == "LIVING":
+        return "Common hall"
+    if lower == "kitchen" or vc == "KITCHEN":
+        return "Kitchen"
+    if lower == "balcony" or vc == "BALCONY":
+        return "Balcony"
+    return clean_area or "Overview"
+
+
+def resolve_photo_outcome(
+    checklist_snapshot: dict[str, Any] | None,
+    answers: list[Any],
+    view_code: str,
+    area_label: str | None = None,
+) -> tuple[str | None, str | None]:
+    """Infer ('PASS'|'FAIL'|None, first_fail_note) for a photo using its area_label or view_code."""
+    vc = (view_code or "").strip().upper()
+    clean_area = " ".join((area_label or "").split()).strip().lower()
+    items = (checklist_snapshot or {}).get("items", [])
+
+    ans_map: dict[str, tuple[str, str | None]] = {}
+    for a in answers:
+        if isinstance(a, dict):
+            ans_map[str(a.get("item_key", ""))] = (str(a.get("result", "")), a.get("note"))
+        else:
+            ans_map[str(a.item_key)] = (str(a.result), a.note)
+
+    matching_items: list[dict[str, Any]] = []
+    if clean_area:
+        matching_items = [
+            it for it in items if " ".join(str(it.get("group", "")).split()).lower() == clean_area
+        ]
+    if not matching_items:
+        matching_items = [
+            it
+            for it in items
+            if _group_area_view(str(it.get("group", ""))) == vc
+            or (vc == "BALCONY" and str(it.get("group", "")).strip().lower() == "balcony")
+        ]
+
+    for it in matching_items:
+        res, note = ans_map.get(str(it.get("item_key", "")), ("", None))
+        if res == "FAIL":
+            return "FAIL", note
+    if vc == "DEFECT":
+        return "FAIL", None
+    if any(ans_map.get(str(it.get("item_key", "")), ("", None))[0] == "PASS" for it in matching_items):
+        return "PASS", None
+    return None, None
+
 
 def decide(answers: list[str], ready_photos: int, *, min_required_photos: int = 2) -> str:
     """Reference pure decision function: mandatory area photos required when all-pass."""
