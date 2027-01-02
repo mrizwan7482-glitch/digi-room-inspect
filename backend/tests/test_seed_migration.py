@@ -6,7 +6,8 @@ from zoneinfo import ZoneInfo
 
 import pytest
 from alembic.config import Config
-from sqlalchemy import create_engine, select, text
+from sqlalchemy import create_engine, inspect, select, text
+from sqlalchemy.exc import DBAPIError
 from sqlalchemy.orm import sessionmaker
 
 from alembic import command
@@ -319,3 +320,125 @@ def test_seed_home2_migration_rejects_incompatible_room_type(isolated_migration_
     assert bhk3 is not None
     assert bhk3.feature_defaults["bathrooms"] == 2
     assert db.scalars(select(Property)).all() == []
+
+
+def test_photo_area_label_migration_upgrade_downgrade_and_trigger(isolated_migration_db):
+    from app.models import Inspection, Photo, Shift
+
+    iso_engine, db = isolated_migration_db
+
+    # Advance to main's predecessor revision (b8c9d0e1f2a3)
+    _run_upgrade(iso_engine, "b8c9d0e1f2a3")
+    pre_cols = {c["name"] for c in inspect(iso_engine).get_columns("photos")}
+    assert "area_label" not in pre_cols
+
+    # Upgrade to c9d0e1f2a3b4 and verify area_label column + trigger definition
+    _run_upgrade(iso_engine, "c9d0e1f2a3b4")
+    post_cols = {c["name"]: c for c in inspect(iso_engine).get_columns("photos")}
+    assert "area_label" in post_cols
+    assert post_cols["area_label"]["nullable"] is True
+
+    # Verify trigger enforces area_label immutability on SUBMITTED inspections while allowing READY -> EXPIRED
+    prop = db.scalar(select(Property).where(Property.code == "H2SUITES"))
+    assert prop is not None
+    room = db.scalar(select(Room).where(Room.property_id == prop.id))
+    assert room is not None
+    cv = db.scalar(select(ChecklistVersion).where(ChecklistVersion.property_id == prop.id))
+    assert cv is not None
+    sup = User(
+        name="Mig Sup",
+        email="migsup",
+        role="SUPERVISOR",
+        password_hash=hash_password("MigPass123!"),
+        active=True,
+        verified_at=datetime.now(UTC),
+    )
+    db.add(sup)
+    db.flush()
+
+    roster = db.scalar(select(Roster).where(Roster.property_id == prop.id, Roster.room_id == room.id))
+    assert roster is not None
+    shift = Shift(
+        property_id=prop.id,
+        supervisor_id=sup.id,
+        supervisor_name_snapshot=sup.name,
+        started_at=datetime.now(UTC),
+    )
+    db.add(shift)
+    db.flush()
+
+    insp = Inspection(
+        property_id=prop.id,
+        room_id=room.id,
+        roster_id=roster.id,
+        shift_id=shift.id,
+        supervisor_id=sup.id,
+        template_id=cv.id,
+        supervisor_name=sup.name,
+        work_date=roster.work_date,
+        room_snapshot=roster.room_snapshot,
+        checklist_snapshot={"template_version": 1, "items": [], "photo_policy": {"min_photos": 2, "max_photos": 25, "requirements": []}},
+        state="DRAFT",
+        started_at=datetime.now(UTC),
+    )
+    db.add(insp)
+    db.flush()
+
+    photo = Photo(
+        inspection_id=insp.id,
+        capture_id=uuid.uuid4(),
+        view_code="BEDROOM",
+        area_label="Room 103",
+        storage_key=f"mig/{uuid.uuid4()}.jpg",
+        thumb_key=f"mig/{uuid.uuid4()}_thumb.jpg",
+        digest=uuid.uuid4().hex,
+        width=800,
+        height=600,
+        byte_count=1000,
+        thumb_byte_count=300,
+        state="READY",
+        received_at=datetime.now(UTC),
+    )
+    photo2 = Photo(
+        inspection_id=insp.id,
+        capture_id=uuid.uuid4(),
+        view_code="BATHROOM",
+        area_label="Bathroom 103",
+        storage_key=f"mig/{uuid.uuid4()}.jpg",
+        thumb_key=f"mig/{uuid.uuid4()}_thumb.jpg",
+        digest=uuid.uuid4().hex,
+        width=800,
+        height=600,
+        byte_count=1000,
+        thumb_byte_count=300,
+        state="READY",
+        received_at=datetime.now(UTC),
+    )
+    db.add_all([photo, photo2])
+    db.flush()
+    insp.state = "SUBMITTED"
+    insp.outcome = "APPROVED"
+    insp.submitted_at = datetime.now(UTC)
+    db.commit()
+
+    # Mutating area_label on a submitted photo must raise trigger exception
+    with pytest.raises(DBAPIError, match="immutable"), iso_engine.begin() as conn:
+        conn.execute(text("UPDATE photos SET area_label = 'Room 104' WHERE id = :pid"), {"pid": photo.id})
+
+    # Retention expiry (READY -> EXPIRED) with unchanged area_label must succeed
+    with iso_engine.begin() as conn:
+        conn.execute(text("UPDATE photos SET state = 'EXPIRED' WHERE id = :pid"), {"pid": photo.id})
+
+    # Downgrade back to b8c9d0e1f2a3 must restore the trigger and drop area_label cleanly
+    _run_downgrade(iso_engine, "b8c9d0e1f2a3")
+    down_cols = {c["name"] for c in inspect(iso_engine).get_columns("photos")}
+    assert "area_label" not in down_cols
+
+    # Verify downgraded trigger still allows READY -> EXPIRED cleanly without area_label
+    with iso_engine.begin() as conn:
+        conn.execute(text("UPDATE photos SET state = 'EXPIRED' WHERE id = :pid"), {"pid": photo2.id})
+
+    # Re-upgrade back to head must succeed
+    _run_upgrade(iso_engine, "head")
+    re_cols = {c["name"] for c in inspect(iso_engine).get_columns("photos")}
+    assert "area_label" in re_cols

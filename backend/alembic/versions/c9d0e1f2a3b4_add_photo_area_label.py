@@ -19,7 +19,9 @@ depends_on: str | Sequence[str] | None = None
 
 
 def upgrade() -> None:
-    op.add_column("photos", sa.Column("area_label", sa.String(length=80), nullable=True))
+    cols = {c["name"] for c in sa.inspect(op.get_bind()).get_columns("photos")}
+    if "area_label" not in cols:
+        op.add_column("photos", sa.Column("area_label", sa.String(length=80), nullable=True))
 
     op.execute("""
     CREATE OR REPLACE FUNCTION prevent_submitted_child_change()
@@ -93,4 +95,6 @@ def downgrade() -> None:
     END;
     $$ LANGUAGE plpgsql;
     """)
-    op.drop_column("photos", "area_label")
+    cols = {c["name"] for c in sa.inspect(op.get_bind()).get_columns("photos")}
+    if "area_label" in cols:
+        op.drop_column("photos", "area_label")
