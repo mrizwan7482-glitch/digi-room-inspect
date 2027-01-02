@@ -1,18 +1,19 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { MemoryRouter, Route, Routes } from "react-router-dom";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { StatusBadge, fmtPct, fmtTimeOnly, readSessionPref, resolvePropertyId, todayIsoDate, writeSessionPref } from "../components/Ui";
 import App from "../App";
 import { LoginPage } from "../features/auth/AuthPages";
 import { AdminOverview } from "../features/dashboard/AdminOverview";
-import { InspectionVisitPage } from "../features/inspections/InspectionVisitPage";
+import { InspectionDetailPage, InspectionVisitPage } from "../features/inspections/InspectionVisitPage";
 import { SupervisorTodayPage } from "../features/inspections/SupervisorPages";
 import { PropertiesPage } from "../features/properties/PropertiesPage";
 import { AuditSettingsPage } from "../features/reports/AuditSettingsPage";
 import { ReportsPage } from "../features/reports/ReportsPage";
 import { RosterPage } from "../features/roster/RosterPage";
 import { AuthProvider } from "../lib/auth";
+import * as cameraLib from "../lib/camera";
 
 function makeJsonResponse(body: unknown, status = 200): Response {
   return new Response(JSON.stringify(body), {
@@ -337,14 +338,28 @@ describe("UI primitives", () => {
     );
 
     const submitBtn2 = await screen.findByRole("button", { name: /Submit \(With corrections\)/i });
+    expect(screen.getByRole("button", { name: /Add photo/i })).not.toBeDisabled();
+    expect(screen.getByText("✓ 1 photo captured")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /✓ Room/i })).not.toBeDisabled();
     fireEvent.click(submitBtn2);
     expect(screen.queryByText("Submit inspection?")).not.toBeInTheDocument();
     expect(screen.getByText(/Please upload the required area photo\(s\) \(1 remaining\) before submitting\./i)).toBeInTheDocument();
     view2.unmount();
 
-    // Once both BEDROOM and BATHROOM photos are uploaded (even unmapped from bottom chips), photo card shows failure note and popup opens
+    // Once 2 BEDROOM (max 2 for PASS) and BATHROOM photos are uploaded, Room maxes at 2 and popup opens on submit
     currentPhotos = [
       ...currentPhotos,
+      {
+        id: "photo-bed-2",
+        capture_id: "cap-1b",
+        view_code: "BEDROOM",
+        width: 800,
+        height: 600,
+        state: "READY",
+        received_at: "2026-12-28T10:05:30Z",
+        url: "/photos/1b.jpg",
+        thumb_url: "/photos/1b_thumb.jpg",
+      },
       {
         id: "photo-bath-1",
         capture_id: "cap-2",
@@ -370,8 +385,8 @@ describe("UI primitives", () => {
 
     const submitBtn3 = await screen.findByRole("button", { name: /Submit \(With corrections\)/i });
     expect(screen.getByText("Broken towel rail", { selector: "div.small" })).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: /Max 1 reached/i })).toBeDisabled();
-    expect(screen.getByText("✓ 1/1 photo captured (max)")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /Max 2 reached/i })).toBeDisabled();
+    expect(screen.getByText("✓ 2/2 photos captured (max)")).toBeInTheDocument();
     expect(screen.getAllByRole("button", { name: /Capture issue photo/i })[0]).not.toBeDisabled();
     expect(screen.getByRole("button", { name: /✓ Room/i })).toBeDisabled();
     expect(screen.getByRole("button", { name: /✓ Bathroom/i })).not.toBeDisabled();
@@ -1630,5 +1645,474 @@ describe("UI primitives", () => {
     expect(await screen.findByText("Inspected (40%)")).toBeInTheDocument();
     expect(screen.queryByText("ACCEPTED")).not.toBeInTheDocument();
     expect((screen.getByLabelText("Work date") as HTMLInputElement).value).toBe("2026-12-28");
+  });
+
+  it("opens Evidence photos in an in-page lightbox with Previous/Next navigation and shows flat/sub-room numbers", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url === "/api/v1/inspections/insp-2bhk") {
+          return makeJsonResponse({
+            inspection: {
+              id: "insp-2bhk",
+              reference: "INSP2BHK",
+              parent_id: null,
+              roster_id: "roster-2bhk",
+              property_id: "prop-1",
+              property_code: "H2S",
+              property_name: "Home2 Suites",
+              room_number: "F.102",
+              work_date: "2026-12-29",
+              state: "SUBMITTED",
+              outcome: "APPROVED",
+              remarks: null,
+              supervisor_name: "Sam",
+              started_at: "2026-12-29T00:00:00Z",
+              submitted_at: "2026-12-29T01:45:00Z",
+              version: 3,
+              room_snapshot: {
+                number: "F.102",
+                floor: "1",
+                room_type_label: "2BHK Flat",
+                room_type_code: "BHK2_STD",
+                features: { bedrooms: 2, bathrooms: 2, living_area: true, kitchen: true, sub_rooms: ["103", "104"] },
+              },
+              checklist_snapshot: {
+                template_version: 1,
+                photo_policy: { min_photos: 2, max_photos: 25, requirements: [] },
+                items: [
+                  { item_key: "bed.1.condition", group: "Room 103", area_index: 1, label: "Room clean", optional: false, order: 1 },
+                ],
+              },
+              answers: [{ item_key: "bed.1.condition", result: "PASS", note: null }],
+              photos: [
+                {
+                  id: "ph-1",
+                  capture_id: "c-1",
+                  view_code: "BEDROOM",
+                  area_label: "Room 103",
+                  area_type: "Room",
+                  display_label: "F.102 · Room 103",
+                  outcome_status: "PASS",
+                  defect_note: null,
+                  width: 800,
+                  height: 600,
+                  state: "READY",
+                  received_at: "2026-12-29T00:03:00Z",
+                  url: "/api/v1/inspections/insp-2bhk/photos/ph-1",
+                  thumb_url: "/api/v1/inspections/insp-2bhk/photos/ph-1?size=thumb",
+                },
+                {
+                  id: "ph-2",
+                  capture_id: "c-2",
+                  view_code: "BATHROOM",
+                  area_label: "Bathroom 104",
+                  area_type: "Bathroom",
+                  display_label: "F.102 · Bathroom 104",
+                  outcome_status: "FAIL",
+                  defect_note: "Tap leaking",
+                  width: 800,
+                  height: 600,
+                  state: "READY",
+                  received_at: "2026-12-29T01:45:00Z",
+                  url: "/api/v1/inspections/insp-2bhk/photos/ph-2",
+                  thumb_url: "/api/v1/inspections/insp-2bhk/photos/ph-2?size=thumb",
+                },
+              ],
+              annotations: [],
+              previous_findings: [],
+            },
+          });
+        }
+        throw new Error(`Unexpected fetch: ${url}`);
+      }),
+    );
+
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const { container } = render(
+      <QueryClientProvider client={qc}>
+        <MemoryRouter initialEntries={["/admin/inspections/insp-2bhk"]}>
+          <Routes>
+            <Route path="/admin/inspections/:inspectionId" element={<InspectionDetailPage adminView />} />
+          </Routes>
+        </MemoryRouter>
+      </QueryClientProvider>,
+    );
+
+    expect(await screen.findByText(/Room F\.102 \(Rooms: 103, 104\)/)).toBeInTheDocument();
+    expect(screen.getByRole("link", { name: /Back to inspections/i })).toHaveAttribute(
+      "href",
+      "/admin/roster?property_id=prop-1&date=2026-12-29",
+    );
+    expect(screen.getByText("F.102 · Room 103")).toBeInTheDocument();
+    expect(screen.getByText("F.102 · Bathroom 104")).toBeInTheDocument();
+    expect(screen.getByText("Note: Tap leaking")).toBeInTheDocument();
+    expect(container.querySelectorAll(".photo-card.photo-pass")).toHaveLength(1);
+    expect(container.querySelectorAll(".photo-card.photo-fail")).toHaveLength(1);
+    expect(container.querySelectorAll('a[target="_blank"]')).toHaveLength(0);
+
+    fireEvent.click(screen.getByRole("button", { name: "View F.102 · Room 103" }));
+    const dialog = await screen.findByRole("dialog", { name: "Evidence photo viewer" });
+    expect(dialog).toBeInTheDocument();
+    expect(screen.getByText("1 / 2")).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "Next photo" }));
+    expect(screen.getByText("2 / 2")).toBeInTheDocument();
+    expect(within(dialog).getByText("Note: Tap leaking")).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "Previous photo" }));
+    expect(screen.getByText("1 / 2")).toBeInTheDocument();
+    expect(within(dialog).queryByText("Note: Tap leaking")).not.toBeInTheDocument();
+
+    const stageImg = within(dialog).getByRole("img", { name: "F.102 · Room 103" });
+    const stage = stageImg.parentElement!;
+    fireEvent.touchStart(stage, { touches: [{ clientX: 260, clientY: 200 }] });
+    fireEvent.touchEnd(stage, { changedTouches: [{ clientX: 120, clientY: 205 }] });
+    expect(screen.getByText("2 / 2")).toBeInTheDocument();
+    expect(within(dialog).getByText("Note: Tap leaking")).toBeInTheDocument();
+
+    fireEvent.touchStart(stage, { touches: [{ clientX: 120, clientY: 200 }] });
+    fireEvent.touchEnd(stage, { changedTouches: [{ clientX: 260, clientY: 195 }] });
+    expect(screen.getByText("1 / 2")).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "Close photo viewer" }));
+    expect(screen.queryByRole("dialog", { name: "Evidence photo viewer" })).not.toBeInTheDocument();
+  });
+
+  it("shows a View inspection button on inspected room cards in supervisor floor list to open read-only inspection details", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url === "/api/v1/properties") {
+          return makeJsonResponse({
+            items: [{ id: "prop-1", code: "H2A", name: "Home2 Apartments", address: "", timezone: "Asia/Kolkata", local_date: "2026-12-29" }],
+          });
+        }
+        if (url === "/api/v1/properties/prop-1") {
+          return makeJsonResponse({
+            property: { id: "prop-1", code: "H2A", name: "Home2 Apartments", address: "", timezone: "Asia/Kolkata", local_date: "2026-12-29" },
+          });
+        }
+        if (url === "/api/v1/properties/prop-1/roster") {
+          return makeJsonResponse({
+            work_date: "2026-12-29",
+            totals: { due: 2, inspected: 1, pending: 1, approved: 1, requires_correction: 0, excluded: 0 },
+            items: [
+              {
+                id: "roster-101",
+                room_id: "room-101",
+                room_number: "101",
+                wing: null,
+                floor: "1",
+                room_type_code: "DELUXE",
+                room_type_label: "Deluxe Room",
+                status: "APPROVED",
+                excluded: false,
+                exclusion_reason: null,
+                access_note: null,
+                latest_inspection: { id: "insp-sup-101", outcome: "APPROVED", supervisor_name: "Sam" },
+                active_draft: null,
+                open_issue: null,
+              },
+              {
+                id: "roster-102",
+                room_id: "room-102",
+                room_number: "102",
+                wing: null,
+                floor: "1",
+                room_type_code: "DELUXE",
+                room_type_label: "Deluxe Room",
+                status: "PENDING",
+                excluded: false,
+                exclusion_reason: null,
+                access_note: null,
+                latest_inspection: null,
+                active_draft: null,
+                open_issue: null,
+              },
+            ],
+          });
+        }
+        if (url === "/api/v1/inspections/insp-sup-101") {
+          return makeJsonResponse({
+            inspection: {
+              id: "insp-sup-101",
+              reference: "INSP101",
+              parent_id: null,
+              roster_id: "roster-101",
+              property_id: "prop-1",
+              property_code: "H2A",
+              property_name: "Home2 Apartments",
+              room_number: "101",
+              work_date: "2026-12-29",
+              state: "SUBMITTED",
+              outcome: "APPROVED",
+              remarks: "All clean",
+              supervisor_name: "Sam",
+              started_at: "2026-12-29T05:00:00Z",
+              submitted_at: "2026-12-29T05:10:00Z",
+              version: 2,
+              room_snapshot: { number: "101", floor: "1", room_type_label: "Deluxe Room", room_type_code: "DELUXE", features: {} },
+              checklist_snapshot: {
+                template_version: 1,
+                photo_policy: { min_photos: 2, max_photos: 25, requirements: [] },
+                items: [{ item_key: "bed.1.condition", group: "Room", area_index: 1, label: "Bed clean", optional: false, order: 1 }],
+              },
+              answers: [{ item_key: "bed.1.condition", result: "PASS", note: null }],
+              photos: [],
+              annotations: [],
+              previous_findings: [],
+            },
+          });
+        }
+        throw new Error(`Unexpected fetch: ${url}`);
+      }),
+    );
+
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    render(
+      <QueryClientProvider client={qc}>
+        <MemoryRouter initialEntries={["/app/properties/prop-1"]}>
+          <Routes>
+            <Route path="/app/properties/:propertyId" element={<SupervisorTodayPage />} />
+            <Route path="/app/inspections/:inspectionId" element={<InspectionVisitPage />} />
+          </Routes>
+        </MemoryRouter>
+      </QueryClientProvider>,
+    );
+
+    fireEvent.click(await screen.findByRole("button", { name: /Floor 1/i }));
+    const viewLinks = screen.getAllByRole("link", { name: /View inspection/i });
+    expect(viewLinks).toHaveLength(1);
+    expect(viewLinks[0]).toHaveAttribute("href", "/app/inspections/insp-sup-101");
+
+    fireEvent.click(viewLinks[0]);
+    expect(await screen.findByText(/Submitted record \(read-only\)\. Work date: 29\/12\/2026\./i)).toBeInTheDocument();
+    expect(screen.getByText("Bed clean")).toBeInTheDocument();
+    expect(screen.getByRole("link", { name: /Back to rooms/i })).toHaveAttribute("href", "/app/properties/prop-1");
+  });
+
+  it("keeps 2BHK multi-photo uploads strictly isolated to Room A vs Room B across uploads and draft resumes", async () => {
+    window.localStorage.clear();
+    vi.spyOn(cameraLib, "imageFileToJpegBlob").mockResolvedValue({
+      blob: new Blob(["jpeg"], { type: "image/jpeg" }),
+      width: 800,
+      height: 600,
+    });
+
+    const checklistItems = [
+      { item_key: "bed.1.condition", group: "Room 103", area_index: 1, label: "Room 103 clean", optional: false, order: 1 },
+      { item_key: "bed.2.condition", group: "Room 104", area_index: 2, label: "Room 104 clean", optional: false, order: 2 },
+      { item_key: "bath.1.condition", group: "Bathroom 103", area_index: 1, label: "Bathroom 103 clean", optional: false, order: 3 },
+      { item_key: "bath.2.condition", group: "Bathroom 104", area_index: 2, label: "Bathroom 104 clean", optional: false, order: 4 },
+    ];
+    const roomSnapshot = {
+      number: "F.102",
+      floor: "1",
+      room_type_label: "2 BHK Flat",
+      room_type_code: "BHK2",
+      features: { bedrooms: 2, bathrooms: 2, living_area: false, kitchen: false, sub_rooms: ["103", "104"] },
+    };
+    const photoPolicy = {
+      min_photos: 2,
+      max_photos: 25,
+      requirements: [
+        { slot: "BEDROOM", label: "Room", accepted_views: ["BEDROOM"] },
+        { slot: "BATHROOM", label: "Bathroom", accepted_views: ["BATHROOM"] },
+      ],
+    };
+
+    const serverPhotos: Array<Record<string, unknown>> = [];
+    const uploadedPayloads: Array<{ view_code: FormDataEntryValue | null; area_label: FormDataEntryValue | null }> = [];
+    let draftVersion = 1;
+    let draftCreated = false;
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        const method = (init?.method || "GET").toUpperCase();
+        if (url === "/api/v1/properties/prop-1/roster/roster-2bhk/preview") {
+          return makeJsonResponse({
+            inspection: {
+              id: "new",
+              reference: "NEW",
+              parent_id: null,
+              roster_id: "roster-2bhk",
+              property_id: "prop-1",
+              property_code: "H2A",
+              property_name: "Home2 Apartments",
+              room_number: "F.102",
+              work_date: "2026-12-29",
+              state: "DRAFT",
+              outcome: null,
+              remarks: null,
+              supervisor_name: "Sam",
+              started_at: "2026-12-29T05:00:00Z",
+              submitted_at: null,
+              version: 0,
+              room_snapshot: roomSnapshot,
+              checklist_snapshot: { template_version: 1, photo_policy: photoPolicy, items: checklistItems },
+              answers: [],
+              photos: [],
+              annotations: [],
+              previous_findings: [],
+            },
+          });
+        }
+        if (url === "/api/v1/properties/prop-1/inspections" && method === "POST") {
+          draftCreated = true;
+          draftVersion = 1;
+          return makeJsonResponse({ inspection: { id: "draft-2bhk-1", version: draftVersion } }, 201);
+        }
+        if (url === "/api/v1/inspections/draft-2bhk-1" && method === "PATCH") {
+          draftVersion += 1;
+          return makeJsonResponse({ version: draftVersion, saved_at: "2026-12-29T05:01:00Z" });
+        }
+        if (url === "/api/v1/inspections/draft-2bhk-1/photos" && method === "POST") {
+          const fd = init?.body as FormData;
+          const viewCode = fd.get("view_code");
+          const areaLabel = fd.get("area_label");
+          uploadedPayloads.push({ view_code: viewCode, area_label: areaLabel });
+          draftVersion += 1;
+          const nextNum = serverPhotos.length + 1;
+          const photoObj = {
+            id: `ph-2bhk-${nextNum}`,
+            capture_id: `cap-${nextNum}`,
+            view_code: String(viewCode || "OVERVIEW"),
+            area_label: areaLabel ? String(areaLabel) : null,
+            area_type: String(viewCode) === "BATHROOM" ? "Bathroom" : "Room",
+            display_label: `F.102 · ${String(areaLabel || "")}`,
+            width: 800,
+            height: 600,
+            state: "READY",
+            received_at: `2026-12-29T05:0${nextNum}:00Z`,
+            url: `/photos/${nextNum}.jpg`,
+            thumb_url: `/photos/${nextNum}_thumb.jpg`,
+          };
+          serverPhotos.push(photoObj);
+          return makeJsonResponse({ version: draftVersion, photo: photoObj }, 201);
+        }
+        if (url === "/api/v1/inspections/draft-2bhk-1" && method === "GET") {
+          return makeJsonResponse({
+            inspection: {
+              id: "draft-2bhk-1",
+              reference: "DRAFT2B",
+              parent_id: null,
+              roster_id: "roster-2bhk",
+              property_id: "prop-1",
+              property_code: "H2A",
+              property_name: "Home2 Apartments",
+              room_number: "F.102",
+              work_date: "2026-12-29",
+              state: "DRAFT",
+              outcome: null,
+              remarks: null,
+              supervisor_name: "Sam",
+              started_at: "2026-12-29T05:00:00Z",
+              submitted_at: null,
+              version: draftVersion,
+              room_snapshot: roomSnapshot,
+              checklist_snapshot: { template_version: 1, photo_policy: photoPolicy, items: checklistItems },
+              answers: checklistItems.map((it) => ({ item_key: it.item_key, result: "PASS", note: null })),
+              photos: [...serverPhotos],
+              annotations: [],
+              previous_findings: [],
+            },
+          });
+        }
+        throw new Error(`Unexpected fetch: ${method} ${url}`);
+      }),
+    );
+
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const view1 = render(
+      <QueryClientProvider client={qc}>
+        <MemoryRouter initialEntries={["/app/properties/prop-1/inspect/roster-2bhk"]}>
+          <Routes>
+            <Route path="/app/properties/:propertyId/inspect/:rosterId" element={<InspectionVisitPage />} />
+          </Routes>
+        </MemoryRouter>
+      </QueryClientProvider>,
+    );
+
+    await screen.findByText("Room 103 clean");
+    // Mark all 4 rooms/bathrooms PASS
+    const passButtons = screen.getAllByRole("button", { name: /✓ Pass/i });
+    passButtons.forEach((btn) => fireEvent.click(btn));
+
+    const room103Item = document.getElementById("check-item-bed.1.condition")!;
+    const room104Item = document.getElementById("check-item-bed.2.condition")!;
+    const fileInput = document.querySelector('input[type="file"]') as HTMLInputElement;
+
+    // 1st photo in Room 103
+    fireEvent.click(within(room103Item).getByRole("button", { name: /Capture photo/i }));
+    const f1 = new File(["img1"], "r103-1.jpg", { type: "image/jpeg" });
+    fireEvent.change(fileInput, { target: { files: [f1] } });
+
+    await waitFor(() => expect(within(room103Item).getByText("✓ 1 photo captured")).toBeInTheDocument());
+    expect(draftCreated).toBe(true);
+    expect(uploadedPayloads[0]).toEqual({ view_code: "BEDROOM", area_label: "Room 103" });
+    // Room 104 must remain untouched (0 photos)
+    expect(within(room104Item).getByText("Photo required for this area")).toBeInTheDocument();
+    expect(within(room104Item).getByRole("button", { name: /Capture photo/i })).not.toBeDisabled();
+
+    // 2nd photo in Room 103 — must stay in Room 103 and NOT spill into Room 104
+    fireEvent.click(within(room103Item).getByRole("button", { name: /Add photo/i }));
+    const f2 = new File(["img2"], "r103-2.jpg", { type: "image/jpeg" });
+    fireEvent.change(fileInput, { target: { files: [f2] } });
+
+    await waitFor(() => expect(within(room103Item).getByText("✓ 2/2 photos captured (max)")).toBeInTheDocument());
+    expect(uploadedPayloads[1]).toEqual({ view_code: "BEDROOM", area_label: "Room 103" });
+    expect(within(room103Item).getByRole("button", { name: /Max 2 reached/i })).toBeDisabled();
+    expect(within(room104Item).getByText("Photo required for this area")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /✓ Room 103/i })).toBeDisabled();
+    expect(screen.getByRole("button", { name: /○ Room 104/i })).not.toBeDisabled();
+
+    // Persistence check: itemPhotoMap was migrated to dri:item-photos:draft-2bhk-1 (not stuck in :new)
+    expect(window.localStorage.getItem("dri:item-photos:draft-2bhk-1")).toContain("ph-2bhk-1");
+    expect(window.localStorage.getItem("dri:item-photos:draft-2bhk-1")).toContain("ph-2bhk-2");
+    view1.unmount();
+
+    // Resume draft AFTER clearing localStorage completely (simulates switching device / browser reload)
+    window.localStorage.clear();
+    const qcResume = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    render(
+      <QueryClientProvider client={qcResume}>
+        <MemoryRouter initialEntries={["/app/inspections/draft-2bhk-1"]}>
+          <Routes>
+            <Route path="/app/inspections/:inspectionId" element={<InspectionVisitPage />} />
+          </Routes>
+        </MemoryRouter>
+      </QueryClientProvider>,
+    );
+
+    const resumed103 = await screen.findByText("Room 103 clean");
+    expect(resumed103).toBeInTheDocument();
+    const resumedRoom103Item = document.getElementById("check-item-bed.1.condition")!;
+    const resumedRoom104Item = document.getElementById("check-item-bed.2.condition")!;
+
+    // Both server photos belong strictly to Room 103 by area_label and show -a/-b in badge; Room 104 must STILL have 0 photos!
+    expect(within(resumedRoom103Item).getByText("✓ 2/2 photos captured (max)")).toBeInTheDocument();
+    expect(within(resumedRoom104Item).getByText("Photo required for this area")).toBeInTheDocument();
+    expect(screen.getByText("F.102 · Room 103-a")).toBeInTheDocument();
+    expect(screen.getByText("F.102 · Room 103-b")).toBeInTheDocument();
+    expect(document.querySelector(".photo-card-title")).toBeNull();
+
+    // Upload 1st photo to Room 104 — Room 103 remains untouched at 2/2, Room 104 shows 1 photo without suffix
+    const resumedFileInput = document.querySelector('input[type="file"]') as HTMLInputElement;
+    fireEvent.click(within(resumedRoom104Item).getByRole("button", { name: /Capture photo/i }));
+    const f3 = new File(["img3"], "r104-1.jpg", { type: "image/jpeg" });
+    fireEvent.change(resumedFileInput, { target: { files: [f3] } });
+
+    await waitFor(() => expect(within(resumedRoom104Item).getByText("✓ 1 photo captured")).toBeInTheDocument());
+    expect(uploadedPayloads[2]).toEqual({ view_code: "BEDROOM", area_label: "Room 104" });
+    expect(within(resumedRoom103Item).getByText("✓ 2/2 photos captured (max)")).toBeInTheDocument();
+    expect(screen.getByText("F.102 · Room 103-a")).toBeInTheDocument();
+    expect(screen.getByText("F.102 · Room 103-b")).toBeInTheDocument();
+    expect(screen.getByText("F.102 · Room 104")).toBeInTheDocument();
+    window.localStorage.clear();
   });
 });

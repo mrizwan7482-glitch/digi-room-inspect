@@ -8,7 +8,11 @@
       size: A4;
       margin: 14mm 12mm 16mm 12mm;
       @bottom-left {
+        {% if report_id and report_id != 'ON-DEMAND' %}
         content: "Report {{ report_id }} · {{ property.code }}";
+        {% else %}
+        content: "{{ property.code }} · {{ scope_label }}";
+        {% endif %}
         font-family: "Segoe UI", Arial, sans-serif;
         font-size: 7.5pt;
         color: #64748b;
@@ -61,10 +65,21 @@
     .visit-card { border: 1px solid #cbd5e1; border-radius: 3px; padding: 3mm; margin-bottom: 5mm; page-break-before: always; }
     .visit-card.first-visit { page-break-before: auto; }
     .visit-header { display: flex; justify-content: space-between; align-items: baseline; border-bottom: 1px solid #e2e8f0; padding-bottom: 1.8mm; margin-bottom: 2.5mm; }
-    .photo-grid { display: flex; flex-wrap: wrap; gap: 3mm; margin-top: 2.5mm; page-break-inside: avoid; }
-    .photo-item { width: 48%; border: 1px solid #e2e8f0; border-radius: 2px; padding: 1.5mm; background: #ffffff; page-break-inside: avoid; }
-    .photo-item img { width: 100%; height: 48mm; object-fit: contain; background: #f8fafc; display: block; }
-    .photo-caption { font-size: 7.2pt; color: #475569; margin-top: 1mm; }
+    .photo-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); column-gap: 3mm; row-gap: 0; align-items: stretch; margin-top: 2.5mm; }
+    .photo-item { border: 1.5px solid #cbd5e1; border-radius: 4px; padding: 2mm; background: #ffffff; page-break-inside: avoid; margin-bottom: 3mm; display: grid; grid-template-rows: subgrid; grid-row: span 3; gap: 0; }
+    .photo-item.photo-pass { border-color: #86efac; background: #f0fdf4; }
+    .photo-item.photo-fail { border-color: #fca5a5; background: #fef2f2; }
+    .photo-item-head { display: flex; justify-content: space-between; align-items: center; gap: 1.5mm 2mm; flex-wrap: wrap; padding-bottom: 1.5mm; }
+    .photo-type-badge {
+      display: inline-block; padding: 0.55mm 2.2mm; border-radius: 999px;
+      font-size: 7.8pt; font-weight: 700; letter-spacing: 0.015em;
+      background: #e2e8f0; color: #0f172a;
+    }
+    .photo-item.photo-pass .photo-type-badge { background: #dcfce7; color: #166534; border: 0.8px solid #86efac; }
+    .photo-item.photo-fail .photo-type-badge { background: #fee2e2; color: #991b1b; border: 0.8px solid #fca5a5; }
+    .photo-item img { width: 100%; height: 48mm; object-fit: contain; background: #ffffff; border-radius: 2px; border: 0.6px solid #e2e8f0; display: block; }
+    .photo-caption { font-size: 7.4pt; color: #475569; padding-top: 1.3mm; }
+    .photo-defect-note { font-size: 7.4pt; color: #991b1b; font-weight: 600; margin-top: 0.6mm; }
     .remarks-box { background: #f8fafc; border: 1px solid #e2e8f0; padding: 2mm 2.5mm; margin: 2mm 0; font-size: 8.2pt; white-space: pre-wrap; word-break: break-word; }
     .revision-note { background: #fffbeb; border: 1px solid #fcd34d; padding: 2mm 3mm; margin-bottom: 3mm; font-size: 8pt; }
     a.room-link { color: #0f172a; text-decoration: underline; text-decoration-color: #94a3b8; }
@@ -95,18 +110,19 @@
     <div class="revision-note"><strong>Revision {{ revision }} note:</strong> {{ revision_reason }}</div>
   {% endif %}
 
+  {% set prop_kind = property.kind_label or ('Hotel' if property.kind == 'HOTEL' else ('Hotel & Service Apartment' if property.kind == 'MIXED' else 'Service Apartment')) %}
   <div class="meta-grid">
     <div class="meta-row">
-      <div class="meta-cell"><span class="label">Property / Kind</span>{{ property.name }} · {{ property.kind }}</div>
+      <div class="meta-cell"><span class="label">Property / Kind</span>{{ property.name }} · {{ prop_kind }}</div>
       <div class="meta-cell"><span class="label">Time zone</span>{{ property.timezone }}</div>
       <div class="meta-cell"><span class="label">Supervisor(s)</span>{{ supervisors | join(', ') if supervisors else '—' }}</div>
       <div class="meta-cell"><span class="label">Generated</span>{{ generated_at_local }}</div>
     </div>
+    {% if report_id and report_id != 'ON-DEMAND' %}
     <div class="meta-row">
       <div class="meta-cell"><span class="label">Report ID</span>{{ report_id }}</div>
-      <div class="meta-cell"><span class="label">Submitted visits</span>{{ totals.submitted_visits }}</div>
-      <div class="meta-cell"><span class="label">Open issues at cutoff</span>{{ totals.open_issues }}</div>
     </div>
+    {% endif %}
   </div>
 
   <div class="kpi-grid">
@@ -154,6 +170,9 @@
             {% else %}
               <strong>{{ r.number }}</strong>
             {% endif %}
+            {% if r.sub_rooms %}
+              <div style="font-size:7pt;color:#64748b;">Rooms: {{ r.sub_rooms | join(', ') }}</div>
+            {% endif %}
           </td>
           <td>{% if r.wing %}{{ r.wing }} · {% endif %}{{ r.floor }}</td>
           <td>{{ r.room_type_label }}</td>
@@ -193,7 +212,14 @@
       <thead><tr><th>Room</th><th>Reason</th><th>Recorded by</th></tr></thead>
       <tbody>
         {% for ex in excluded_rooms %}
-          <tr><td>{{ ex.number }}</td><td>{{ ex.reason or '—' }}</td><td>{{ ex.excluded_by or '—' }}</td></tr>
+          <tr>
+            <td>
+              <strong>{{ ex.number }}</strong>
+              {% if ex.sub_rooms %}<div style="font-size:7pt;color:#64748b;">Rooms: {{ ex.sub_rooms | join(', ') }}</div>{% endif %}
+            </td>
+            <td>{{ ex.reason or '—' }}</td>
+            <td>{{ ex.excluded_by or '—' }}</td>
+          </tr>
         {% endfor %}
       </tbody>
     </table>
@@ -206,7 +232,9 @@
       <section id="visit-{{ v.id }}" class="visit-card {{ 'first-visit' if loop.first else '' }}">
         <div class="visit-header">
           <div>
-            <strong style="font-size:11pt;">Room {{ v.room_number }}</strong>
+            <strong style="font-size:11pt;">
+              Room {{ v.room_number }}{% if v.sub_rooms %} (Rooms: {{ v.sub_rooms | join(', ') }}){% endif %}
+            </strong>
             <span style="color:#475569;"> · {{ v.room_type_label }} · Ref {{ v.reference }}</span>
             {% if v.parent_reference %}
               <div style="font-size:7.6pt;color:#64748b;">Recheck following visit {{ v.parent_reference }}</div>
@@ -252,10 +280,23 @@
           <h3>Photographic evidence ({{ v.photos | length }})</h3>
           <div class="photo-grid">
             {% for p in v.photos %}
-              <div class="photo-item">
-                <img src="data:image/jpeg;base64,{{ p.data_b64 }}" alt="{{ p.view_code }}" />
+              {% set p_label = p.display_label or (v.room_number ~ ' · ' ~ p.view_code) %}
+              {% set p_status = p.outcome_status %}
+              <div class="photo-item {{ 'photo-pass' if p_status == 'PASS' else ('photo-fail' if p_status == 'FAIL' else '') }}">
+                <div class="photo-item-head">
+                  <span class="photo-type-badge">{{ p_label }}</span>
+                  {% if p_status == 'PASS' %}
+                    <span class="badge b-pass">Pass</span>
+                  {% elif p_status == 'FAIL' %}
+                    <span class="badge b-fail">Fail</span>
+                  {% endif %}
+                </div>
+                <img src="data:image/jpeg;base64,{{ p.data_b64 }}" alt="{{ p_label }}" />
                 <div class="photo-caption">
-                  <strong>{{ p.view_code }}</strong> · {{ p.width }}×{{ p.height }} · Received {{ p.received_at_local }}
+                  <span>{{ p.width }}×{{ p.height }} · Received {{ p.received_at_local }}</span>
+                  {% if p_status == 'FAIL' and p.defect_note %}
+                    <div class="photo-defect-note">Note: {{ p.defect_note }}</div>
+                  {% endif %}
                 </div>
               </div>
             {% endfor %}
@@ -283,13 +324,16 @@
       <tbody>
         {% for iss in open_issues %}
           <tr>
-            <td><strong>{{ iss.room_number }}</strong></td>
+            <td>
+              <strong>{{ iss.room_number }}</strong>
+              {% if iss.sub_rooms %}<div style="font-size:7pt;color:#64748b;">Rooms: {{ iss.sub_rooms | join(', ') }}</div>{% endif %}
+            </td>
             <td>{{ iss.opened_at_local }}</td>
             <td>{{ iss.age_hours }}</td>
             <td>{{ iss.supervisor }}</td>
             <td>
               {% for f in iss.failed_notes %}
-                <div><strong>{{ f.item_key }}:</strong> {{ f.note }}</div>
+                <div><strong>{{ (f.group ~ ': ' ~ f.label) if f.group else f.item_key }}:</strong> {{ f.note }}</div>
               {% endfor %}
             </td>
           </tr>

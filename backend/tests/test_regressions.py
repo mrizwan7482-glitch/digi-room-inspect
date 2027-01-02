@@ -1299,11 +1299,14 @@ def test_on_demand_pdf_identifier_and_cutoff_boundary(db_session, make_client):
     insp3.submitted_at = cutoff_utc + timedelta(seconds=1)
     db_session.commit()
 
-    # 1. Late inspection after cutoff must NOT block on-demand PDF; PDF uses ON-DEMAND instead of random UUID
+    # 1. Late inspection after cutoff must NOT block on-demand PDF; ON-DEMAND / Report ID are omitted
     res = sup_c.get(f"/api/v1/properties/{prop['id']}/daily-pdf")
     assert res.status_code == 200
     on_demand_text = "\n".join(page.extract_text() or "" for page in PdfReader(io.BytesIO(res.content)).pages)
-    assert "ON-DEMAND" in on_demand_text
+    assert "ON-DEMAND" not in on_demand_text
+    assert "Report ID" not in on_demand_text
+    assert "Submitted visits" not in on_demand_text
+    assert "Open issues at cutoff" not in on_demand_text
     assert "Test Inn" in on_demand_text
     assert not re.search(
         r"Report ID\s+[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}",
@@ -1897,4 +1900,155 @@ def test_dashboard_scopes_open_issues_and_last_email_by_date(db_session: Session
         assert dash_past["properties"][0]["last_email_state"] == "ACCEPTED"
     finally:
         set_clock_override(None)
+
+
+def test_photo_area_label_watermark_and_pdf_flat_sub_rooms(db_session: Session, make_client):
+    from types import SimpleNamespace
+
+    from app.services.reports import _build_report_render_context, build_report_snapshot, jinja_env
+
+    _, sup1, _, ac, ac_csrf, prop, _, rt_map = _setup_basic_property(db_session, make_client)
+    flat_res = ac.post(
+        f"/api/v1/properties/{prop['id']}/rooms",
+        headers={"X-CSRF-Token": ac_csrf},
+        json={
+            "number": "F.102",
+            "floor": "1",
+            "room_type_id": rt_map["BHK2"],
+            "features": {
+                "bedrooms": 2,
+                "bathrooms": 2,
+                "living_area": True,
+                "kitchen": True,
+                "sub_rooms": ["103", "104"],
+            },
+            "include_today": True,
+        },
+    )
+    assert flat_res.status_code == 201, flat_res.text
+    flat = flat_res.json()["room"]
+
+    sc = make_client()
+    _, sc_csrf = login_client(sc, "sup1@example.test", "SupPassword123!")
+    roster = {r["room_number"]: r for r in sc.get(f"/api/v1/properties/{prop['id']}/roster").json()["items"]}
+    shift = sc.post(f"/api/v1/properties/{prop['id']}/shifts", headers={"X-CSRF-Token": sc_csrf}).json()["shift"]
+    draft = sc.post(
+        f"/api/v1/properties/{prop['id']}/inspections",
+        headers={"X-CSRF-Token": sc_csrf},
+        json={"roster_id": roster[flat["number"]]["id"], "shift_id": shift["id"]},
+    ).json()["inspection"]
+    ver = draft["version"]
+
+    uploads = [
+        ("BEDROOM", "Room 103", (30, 80, 120)),
+        ("BEDROOM", "Room 103", (90, 140, 180)),
+        ("BATHROOM", "Bathroom 104", (40, 120, 80)),
+        ("LIVING", "Common hall", (80, 60, 120)),
+        ("KITCHEN", "Kitchen", (120, 80, 40)),
+    ]
+    uploaded_photos = []
+    for view, area_lbl, color in uploads:
+        up = sc.post(
+            f"/api/v1/inspections/{draft['id']}/photos",
+            headers={"X-CSRF-Token": sc_csrf},
+            files={"file": (f"{view}.jpg", make_synthetic_jpeg(area_lbl, color), "image/jpeg")},
+            data={
+                "capture_id": str(uuid.uuid4()),
+                "view_code": view,
+                "area_label": area_lbl,
+                "version": str(ver),
+            },
+        )
+        assert up.status_code == 201, up.text
+        ver = up.json()["version"]
+        uploaded_photos.append(up.json()["photo"])
+
+    assert uploaded_photos[0]["area_label"] == "Room 103"
+    assert uploaded_photos[0]["display_label"] == "F.102 · Room 103"
+    assert uploaded_photos[2]["area_label"] == "Bathroom 104"
+    assert uploaded_photos[2]["display_label"] == "F.102 · Bathroom 104"
+
+    draft_detail = sc.get(f"/api/v1/inspections/{draft['id']}").json()["inspection"]
+    assert {p["display_label"] for p in draft_detail["photos"]} == {
+        "F.102 · Room 103-a",
+        "F.102 · Room 103-b",
+        "F.102 · Bathroom 104",
+        "F.102 · Common hall",
+        "F.102 · Kitchen",
+    }
+
+    answers = [
+        {
+            "item_key": it["item_key"],
+            "result": "FAIL" if it["item_key"] == "bath.2.condition" else "PASS",
+            "note": "Mirror crack" if it["item_key"] == "bath.2.condition" else None,
+        }
+        for it in draft["checklist_snapshot"]["items"]
+    ]
+    ver = sc.patch(
+        f"/api/v1/inspections/{draft['id']}",
+        headers={"X-CSRF-Token": sc_csrf},
+        json={"version": ver, "answers": answers},
+    ).json()["version"]
+    sub = sc.post(
+        f"/api/v1/inspections/{draft['id']}/submit",
+        headers={"X-CSRF-Token": sc_csrf, "Idempotency-Key": str(uuid.uuid4())},
+        json={"version": ver, "outcome": "REQUIRES_CORRECTION"},
+    )
+    assert sub.status_code == 200, sub.text
+
+    work_date = local_date_for(now_utc(), "Asia/Kolkata")
+    transient = SimpleNamespace(
+        id="TEST-SNAP",
+        property_id=uuid.UUID(prop["id"]),
+        kind="DAILY",
+        work_date=work_date,
+        revision=1,
+        revision_reason=None,
+    )
+    snap = build_report_snapshot(db_session, transient)  # type: ignore[arg-type]
+    flat_row = next(r for r in snap["rooms"] if r["number"] == "F.102")
+    assert flat_row["sub_rooms"] == ["103", "104"]
+    visit_snap = snap["visits"][0]
+    assert visit_snap["sub_rooms"] == ["103", "104"]
+    assert {p["display_label"] for p in visit_snap["photos"]} == {
+        "F.102 · Room 103-a",
+        "F.102 · Room 103-b",
+        "F.102 · Bathroom 104",
+        "F.102 · Common hall",
+        "F.102 · Kitchen",
+    }
+    by_label = {p["display_label"]: p for p in visit_snap["photos"]}
+    assert by_label["F.102 · Room 103-a"]["outcome_status"] == "PASS"
+    assert by_label["F.102 · Room 103-a"]["area_type"] == "Room"
+    assert by_label["F.102 · Room 103-b"]["outcome_status"] == "PASS"
+    assert by_label["F.102 · Bathroom 104"]["outcome_status"] == "FAIL"
+    assert by_label["F.102 · Bathroom 104"]["area_type"] == "Bathroom"
+    assert by_label["F.102 · Bathroom 104"]["defect_note"] == "Mirror crack"
+
+    render_ctx = _build_report_render_context(snap)
+    rendered_html = jinja_env.get_template("report_pdf.html").render(**render_ctx)
+    assert "Rooms: 103, 104" in rendered_html
+    assert '<span class="photo-type-badge">F.102 · Room 103-a</span>' in rendered_html
+    assert '<span class="photo-type-badge">F.102 · Room 103-b</span>' in rendered_html
+    assert '<span class="photo-type-badge">F.102 · Bathroom 104</span>' in rendered_html
+    assert '<span class="photo-caption-title">' not in rendered_html
+    assert "photo-pass" in rendered_html
+    assert "photo-fail" in rendered_html
+    assert "Note: Mirror crack" in rendered_html
+    assert "Test Inn · Hotel" in rendered_html
+
+    # On-demand PDF and SERVICED_APARTMENT rendering: omit ON-DEMAND/Report ID and humanize property kind
+    apt_ctx = dict(render_ctx)
+    apt_ctx["report_id"] = "ON-DEMAND"
+    apt_ctx["property"] = {**render_ctx["property"], "kind": "SERVICED_APARTMENT"}
+    apt_ctx["property"].pop("kind_label", None)
+    apt_html = jinja_env.get_template("report_pdf.html").render(**apt_ctx)
+    assert "SERVICED_APARTMENT" not in apt_html
+    assert "Test Inn · Service Apartment" in apt_html
+    assert "ON-DEMAND" not in apt_html
+    assert "Report ID" not in apt_html
+    assert "Submitted visits" not in apt_html
+    assert "Open issues at cutoff" not in apt_html
+
 

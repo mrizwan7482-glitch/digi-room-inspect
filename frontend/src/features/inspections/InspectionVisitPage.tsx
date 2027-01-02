@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link, useLocation, useNavigate, useParams } from "react-router-dom";
-import { ArrowRight, Camera, CheckCircle2, Home, RotateCcw, Trash2, X } from "lucide-react";
+import { ArrowLeft, ArrowRight, Camera, CheckCircle2, ChevronLeft, ChevronRight, Home, RotateCcw, Trash2, X } from "lucide-react";
 import { apiFetch, apiJson, ApiError } from "../../lib/api";
 import { imageFileToJpegBlob } from "../../lib/camera";
 import { ConfirmModal, ErrorBanner, fmtDate, fmtLocalTime, fmtTimeOnly, LoadingState, StatusBadge } from "../../components/Ui";
@@ -19,12 +19,25 @@ interface PhotoItem {
   id: string;
   capture_id: string;
   view_code: string;
+  area_label?: string | null;
+  area_type?: string | null;
+  display_label?: string | null;
+  outcome_status?: "PASS" | "FAIL" | null;
+  defect_note?: string | null;
   width: number;
   height: number;
   state: string;
   received_at: string;
   url: string | null;
   thumb_url: string | null;
+}
+
+interface RoomSnapshotInfo {
+  number: string;
+  floor: string;
+  room_type_label: string;
+  room_type_code: string;
+  features: Record<string, unknown>;
 }
 
 interface InspectionDetail {
@@ -44,7 +57,7 @@ interface InspectionDetail {
   started_at: string;
   submitted_at: string | null;
   version: number;
-  room_snapshot: { number: string; floor: string; room_type_label: string; room_type_code: string; features: Record<string, unknown> };
+  room_snapshot: RoomSnapshotInfo;
   checklist_snapshot: {
     template_version: number;
     photo_policy: {
@@ -70,6 +83,221 @@ const VIEW_LABELS: Record<string, string> = {
   OVERVIEW: "General / overall",
 };
 
+function getSnapshotSubRooms(roomSnapshot: RoomSnapshotInfo | undefined): string[] {
+  const features = roomSnapshot?.features || {};
+  const rawSubs = features.sub_rooms;
+  if (Array.isArray(rawSubs)) {
+    const cleaned = rawSubs.map((s) => String(s || "").trim()).filter(Boolean);
+    if (cleaned.length > 0) return cleaned;
+  }
+  const bedrooms = Number(features.bedrooms || 1);
+  if (Number.isFinite(bedrooms) && bedrooms > 1) {
+    return Array.from({ length: bedrooms }, (_, i) => `Room ${i + 1}`);
+  }
+  return [];
+}
+
+function formatPhotoCardLabel(
+  roomSnapshot: RoomSnapshotInfo | undefined,
+  photo: PhotoItem,
+  fallbackGroup?: string,
+): string {
+  if (photo.display_label && !fallbackGroup) return photo.display_label;
+  const roomNum = String(roomSnapshot?.number || "").trim();
+  const areaText = (fallbackGroup || photo.area_label || VIEW_LABELS[photo.view_code] || photo.view_code).trim();
+  if (roomNum && !areaText.toUpperCase().startsWith(roomNum.toUpperCase())) {
+    return `${roomNum} · ${areaText}`;
+  }
+  return areaText;
+}
+
+function assignPhotoSequenceLabels(baseLabels: string[]): string[] {
+  const counts = new Map<string, number>();
+  for (const lbl of baseLabels) {
+    const key = normalizeGroupName(lbl);
+    counts.set(key, (counts.get(key) || 0) + 1);
+  }
+  const seen = new Map<string, number>();
+  return baseLabels.map((lbl) => {
+    const key = normalizeGroupName(lbl);
+    if ((counts.get(key) || 0) <= 1) return lbl;
+    const idx = seen.get(key) || 0;
+    seen.set(key, idx + 1);
+    const suffix = idx < 26 ? String.fromCharCode(97 + idx) : String(idx + 1);
+    return `${lbl}-${suffix}`;
+  });
+}
+
+function normalizeGroupName(name?: string | null): string {
+  return String(name || "")
+    .trim()
+    .replace(/\s+/g, " ")
+    .toLowerCase();
+}
+
+function resolveClientPhotoOutcome(
+  inspection: InspectionDetail,
+  photo: PhotoItem,
+): { status: "PASS" | "FAIL" | null; defectNote: string | null } {
+  if (photo.outcome_status === "PASS" || photo.outcome_status === "FAIL") {
+    return { status: photo.outcome_status, defectNote: photo.defect_note || null };
+  }
+  const ansMap = new Map(inspection.answers.map((a) => [a.item_key, a]));
+  const items = inspection.checklist_snapshot.items || [];
+  const cleanArea = normalizeGroupName(photo.area_label);
+  let matching = cleanArea
+    ? items.filter((it) => normalizeGroupName(it.group) === cleanArea)
+    : [];
+  if (matching.length === 0) {
+    matching = items.filter(
+      (it) =>
+        getAreaView(it.group) === photo.view_code ||
+        (photo.view_code === "BALCONY" && it.group.trim().toLowerCase() === "balcony"),
+    );
+  }
+  for (const it of matching) {
+    const a = ansMap.get(it.item_key);
+    if (a?.result === "FAIL") {
+      return { status: "FAIL", defectNote: a.note || null };
+    }
+  }
+  if (photo.view_code === "DEFECT") return { status: "FAIL", defectNote: null };
+  if (matching.some((it) => ansMap.get(it.item_key)?.result === "PASS")) {
+    return { status: "PASS", defectNote: null };
+  }
+  return { status: null, defectNote: null };
+}
+
+interface LightboxSlide {
+  id: string;
+  url: string;
+  label: string;
+  status: "PASS" | "FAIL" | null;
+  defectNote?: string | null;
+  receivedAt: string;
+}
+
+function PhotoLightbox({
+  photos,
+  index,
+  onChangeIndex,
+  onClose,
+}: {
+  photos: LightboxSlide[];
+  index: number;
+  onChangeIndex: (next: number) => void;
+  onClose: () => void;
+}) {
+  const total = photos.length;
+  const safeIndex = ((index % total) + total) % total;
+  const active = photos[safeIndex];
+  const touchStartRef = useRef<{ x: number; y: number } | null>(null);
+
+  useEffect(() => {
+    const prevOverflow = document.body.style.overflow;
+    document.body.style.overflow = "hidden";
+    return () => {
+      document.body.style.overflow = prevOverflow;
+    };
+  }, []);
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        onClose();
+      } else if (e.key === "ArrowLeft" && total > 1) {
+        onChangeIndex((safeIndex - 1 + total) % total);
+      } else if (e.key === "ArrowRight" && total > 1) {
+        onChangeIndex((safeIndex + 1) % total);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [safeIndex, total, onChangeIndex, onClose]);
+
+  if (!active) return null;
+
+  return (
+    <div
+      className="lightbox-backdrop"
+      role="dialog"
+      aria-modal="true"
+      aria-label="Evidence photo viewer"
+      onClick={onClose}
+    >
+      <div className="lightbox-dialog" onClick={(e) => e.stopPropagation()}>
+        <div className="lightbox-header">
+          <div className="lightbox-meta">
+            <div className="row" style={{ gap: "0.4rem", flexWrap: "wrap" }}>
+              <span className="photo-type-badge">{active.label}</span>
+              {active.status && <StatusBadge status={active.status} />}
+            </div>
+            <div className="lightbox-title-block">
+              <span className="small muted">{fmtLocalTime(active.receivedAt)}</span>
+            </div>
+            {active.status === "FAIL" && active.defectNote && (
+              <div className="lightbox-defect-note">
+                Note: {active.defectNote}
+              </div>
+            )}
+          </div>
+          <button
+            type="button"
+            className="btn btn-sm lightbox-close-btn"
+            aria-label="Close photo viewer"
+            onClick={onClose}
+          >
+            <X size={16} /> Close
+          </button>
+        </div>
+        <div
+          className="lightbox-stage"
+          onTouchStart={(e) => {
+            const t = e.touches[0];
+            if (t) touchStartRef.current = { x: t.clientX, y: t.clientY };
+          }}
+          onTouchEnd={(e) => {
+            const start = touchStartRef.current;
+            touchStartRef.current = null;
+            const t = e.changedTouches[0];
+            if (!start || !t || total <= 1) return;
+            const dx = t.clientX - start.x;
+            const dy = t.clientY - start.y;
+            if (Math.abs(dx) > 40 && Math.abs(dx) > Math.abs(dy)) {
+              onChangeIndex(dx < 0 ? (safeIndex + 1) % total : (safeIndex - 1 + total) % total);
+            }
+          }}
+        >
+          <img src={active.url} alt={active.label} />
+        </div>
+        <div className="lightbox-footer">
+          <button
+            type="button"
+            className="btn lightbox-nav-btn"
+            disabled={total <= 1}
+            aria-label="Previous photo"
+            onClick={() => onChangeIndex((safeIndex - 1 + total) % total)}
+          >
+            <ChevronLeft size={18} /> Previous
+          </button>
+          <span className="small muted lightbox-counter">
+            {safeIndex + 1} / {total}
+          </span>
+          <button
+            type="button"
+            className="btn lightbox-nav-btn"
+            disabled={total <= 1}
+            aria-label="Next photo"
+            onClick={() => onChangeIndex((safeIndex + 1) % total)}
+          >
+            Next <ChevronRight size={18} />
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
 function getAreaView(groupName: string): string | null {
   if (groupName.startsWith("Room")) return "BEDROOM";
   if (groupName.startsWith("Bathroom")) return "BATHROOM";
@@ -81,21 +309,66 @@ function getAreaView(groupName: string): string | null {
 function getItemInlinePhotos(
   photos: PhotoItem[],
   itemPhotoMap: Record<string, string[]>,
+  allMappedIds: Set<string>,
+  knownGroupNames: Set<string>,
+  groupName: string,
   itemKey: string,
   idx: number,
-  isFirstGroupForView: boolean,
+  isFirstLegacyGroupForView: boolean,
   areaView: string | null,
 ): PhotoItem[] {
   const mappedIds = itemPhotoMap[itemKey] || [];
-  return photos.filter(
-    (p) =>
-      mappedIds.includes(p.id) ||
-      (idx === 0 &&
-        isFirstGroupForView &&
-        areaView &&
-        p.view_code === areaView &&
-        Object.values(itemPhotoMap).every((ids) => !ids.includes(p.id))),
-  );
+  const normGroup = normalizeGroupName(groupName);
+  return photos.filter((p) => {
+    const normArea = normalizeGroupName(p.area_label);
+    const hasKnownArea = Boolean(normArea) && knownGroupNames.has(normArea);
+    if (mappedIds.includes(p.id)) {
+      // Never render a photo belonging to another named checklist group here, even if storage state was stale.
+      return !hasKnownArea || normArea === normGroup;
+    }
+    if (allMappedIds.has(p.id)) {
+      return false;
+    }
+    if (idx !== 0) {
+      return false;
+    }
+    if (normArea) {
+      return normArea === normGroup;
+    }
+    return Boolean(isFirstLegacyGroupForView && areaView && p.view_code === areaView);
+  });
+}
+
+function resolveDraftPhotoLink(
+  photo: PhotoItem,
+  items: ChecklistItem[],
+  groups: [string, ChecklistItem[]][],
+  itemPhotoMap: Record<string, string[]>,
+  answers: Record<string, { result: "PASS" | "FAIL" | "NA"; note: string }>,
+  firstGroupByView: Record<string, string>,
+): ChecklistItem | undefined {
+  const normArea = normalizeGroupName(photo.area_label);
+  const matchingGroup = normArea
+    ? groups.find(([g]) => normalizeGroupName(g) === normArea)
+    : undefined;
+  const linkedEntry = Object.entries(itemPhotoMap).find(([, ids]) => ids.includes(photo.id));
+  if (linkedEntry) {
+    const exact = items.find((it) => it.item_key === linkedEntry[0]);
+    if (exact && (!matchingGroup || normalizeGroupName(exact.group) === normArea)) {
+      return exact;
+    }
+  }
+  if (matchingGroup) {
+    const groupItems = matchingGroup[1];
+    return groupItems.find((it) => answers[it.item_key]?.result === "FAIL") || groupItems[0];
+  }
+  if (normArea) {
+    return undefined;
+  }
+  const legacyGroupName = firstGroupByView[photo.view_code];
+  const legacyGroup = legacyGroupName ? groups.find(([g]) => g === legacyGroupName) : undefined;
+  if (!legacyGroup) return undefined;
+  return legacyGroup[1].find((it) => answers[it.item_key]?.result === "FAIL") || legacyGroup[1][0];
 }
 
 export function InspectionVisitPage() {
@@ -174,12 +447,31 @@ function InspectionDetailView({
   justSubmitted?: boolean;
 }) {
   const ansMap = new Map(inspection.answers.map((a) => [a.item_key, a]));
+  const [lightboxIndex, setLightboxIndex] = useState<number | null>(null);
   const { data: myProps } = useQuery({
     queryKey: ["my-properties"],
     enabled: !adminView,
     queryFn: () => apiFetch<{ items: { id: string }[] }>("/properties"),
   });
   const hasMultipleProperties = (myProps?.items?.length ?? 0) > 1;
+  const subRooms = getSnapshotSubRooms(inspection.room_snapshot);
+  const photoBadgeLabels = assignPhotoSequenceLabels(
+    inspection.photos.map((p) => formatPhotoCardLabel(inspection.room_snapshot, p)),
+  );
+  const labelByPhotoId = new Map(inspection.photos.map((p, i) => [p.id, photoBadgeLabels[i]]));
+  const viewablePhotos: LightboxSlide[] = inspection.photos
+    .filter((p) => p.state !== "EXPIRED" && Boolean(p.thumb_url) && Boolean(p.url))
+    .map((p) => {
+      const { status, defectNote } = resolveClientPhotoOutcome(inspection, p);
+      return {
+        id: p.id,
+        url: p.url!,
+        label: labelByPhotoId.get(p.id) || formatPhotoCardLabel(inspection.room_snapshot, p),
+        status,
+        defectNote,
+        receivedAt: p.received_at,
+      };
+    });
 
   useEffect(() => {
     if (justSubmitted) {
@@ -189,10 +481,11 @@ function InspectionDetailView({
 
   return (
     <div className="stack" style={!adminView ? { paddingBottom: "4.75rem" } : undefined}>
-      <div className="row-between">
-        <div>
+      <div className="row-between" style={{ alignItems: "flex-start" }}>
+        <div style={{ minWidth: 0, flex: "1 1 200px", overflowWrap: "anywhere" }}>
           <h1 style={{ margin: 0, fontSize: "1.3rem" }}>
             {inspection.property_name} · Room {inspection.room_snapshot.number}
+            {subRooms.length > 0 ? ` (Rooms: ${subRooms.join(", ")})` : ""}
           </h1>
           <div className="small muted">
             Ref {inspection.reference} · {inspection.room_snapshot.room_type_label} · {inspection.supervisor_name} · {fmtLocalTime(inspection.submitted_at)}
@@ -213,9 +506,12 @@ function InspectionDetailView({
       )}
 
       {adminView && (
-        <div className="row" style={{ gap: "0.5rem", flexWrap: "wrap" }}>
-          <Link to="/admin/roster" className="btn btn-primary btn-sm">
-            Back to roster <ArrowRight size={15} />
+        <div className="row detail-nav-row" style={{ gap: "0.5rem", flexWrap: "wrap" }}>
+          <Link
+            to={`/admin/roster?property_id=${inspection.property_id}&date=${inspection.work_date}`}
+            className="btn btn-primary btn-sm"
+          >
+            <ArrowLeft size={15} /> Back to inspections
           </Link>
           <Link to="/admin" className="btn btn-sm">
             <Home size={15} /> Home
@@ -233,38 +529,65 @@ function InspectionDetailView({
       <div className="card stack">
         <strong>Evidence photos ({inspection.photos.length})</strong>
         <div className="photo-grid">
-          {inspection.photos.map((p) => (
-            <div key={p.id} className="photo-card">
-              {p.state === "EXPIRED" || !p.thumb_url || !p.url ? (
-                <div
-                  className="muted small"
-                  style={{
-                    height: 110,
-                    display: "flex",
-                    alignItems: "center",
-                    justifyContent: "center",
-                    textAlign: "center",
-                    padding: "0.5rem",
-                    background: "var(--surface-muted)",
-                  }}
-                >
-                  Archived in PDF
-                  <br />
-                  (raw photo expired)
+          {inspection.photos.map((p) => {
+            const label = labelByPhotoId.get(p.id) || formatPhotoCardLabel(inspection.room_snapshot, p);
+            const { status: photoStatus, defectNote } = resolveClientPhotoOutcome(inspection, p);
+            const statusClass =
+              photoStatus === "PASS" ? " photo-pass" : photoStatus === "FAIL" ? " photo-fail" : "";
+            const viewIdx = viewablePhotos.findIndex((vp) => vp.id === p.id);
+            return (
+              <div key={p.id} className={`photo-card${statusClass}`}>
+                <div className="photo-card-top">
+                  <span className="photo-type-badge">{label}</span>
+                  {photoStatus && <StatusBadge status={photoStatus} />}
                 </div>
-              ) : (
-                <a href={p.url} target="_blank" rel="noreferrer">
-                  <img src={p.thumb_url} alt={p.view_code} />
-                </a>
-              )}
-              <div className="photo-card-body">
-                <strong>{p.view_code}</strong>
-                <span className="muted">{fmtLocalTime(p.received_at)}</span>
+                {p.state === "EXPIRED" || !p.thumb_url || !p.url || viewIdx < 0 ? (
+                  <div
+                    className="muted small"
+                    style={{
+                      height: 120,
+                      display: "flex",
+                      alignItems: "center",
+                      justifyContent: "center",
+                      textAlign: "center",
+                      padding: "0.5rem",
+                      background: "var(--surface-muted)",
+                    }}
+                  >
+                    Archived in PDF
+                    <br />
+                    (raw photo expired)
+                  </div>
+                ) : (
+                  <button
+                    type="button"
+                    className="photo-thumb-btn"
+                    aria-label={`View ${label}`}
+                    onClick={() => setLightboxIndex(viewIdx)}
+                  >
+                    <img src={p.thumb_url} alt={label} />
+                  </button>
+                )}
+                <div className="photo-card-body">
+                  <span className="muted">{fmtLocalTime(p.received_at)}</span>
+                  {photoStatus === "FAIL" && defectNote && (
+                    <span className="photo-defect-note">Note: {defectNote}</span>
+                  )}
+                </div>
               </div>
-            </div>
-          ))}
+            );
+          })}
         </div>
       </div>
+
+      {lightboxIndex !== null && viewablePhotos.length > 0 && (
+        <PhotoLightbox
+          photos={viewablePhotos}
+          index={lightboxIndex}
+          onChangeIndex={setLightboxIndex}
+          onClose={() => setLightboxIndex(null)}
+        />
+      )}
 
       <div className="card stack">
         <strong>Checklist results</strong>
@@ -298,7 +621,11 @@ function InspectionDetailView({
               className="btn btn-primary btn-lg"
               style={{ flex: 1 }}
             >
-              Inspect next room <ArrowRight size={17} />
+              {justSubmitted ? (
+                <>Inspect next room <ArrowRight size={17} /></>
+              ) : (
+                <><ArrowLeft size={17} /> Back to rooms</>
+              )}
             </Link>
           </div>
         </div>
@@ -351,17 +678,38 @@ function DraftEditor({
   const [cameraError, setCameraError] = useState<string | null>(null);
   const pendingViewRef = useRef("OVERVIEW");
   const pendingItemKeyRef = useRef<string | null>(null);
+  const pendingAreaLabelRef = useRef<string | null>(null);
   const replacePhotoIdRef = useRef<string | null>(null);
-  const storageKey = `dri:item-photos:${initial.id}`;
+  const [draftLightboxIndex, setDraftLightboxIndex] = useState<number | null>(null);
+  const [activeDraftId, setActiveDraftId] = useState<string | null>(initial.id === "new" ? null : initial.id);
+  const storageKey = activeDraftId ? `dri:item-photos:${activeDraftId}` : null;
   const [itemPhotoMap, setItemPhotoMap] = useState<Record<string, string[]>>(() => {
+    if (initial.id === "new") {
+      try {
+        localStorage.removeItem("dri:item-photos:new");
+      } catch {
+        // ignore storage errors
+      }
+      return {};
+    }
     try {
-      const raw = localStorage.getItem(storageKey);
-      return raw ? (JSON.parse(raw) as Record<string, string[]>) : {};
+      const raw = localStorage.getItem(`dri:item-photos:${initial.id}`);
+      if (!raw) return {};
+      const parsed = JSON.parse(raw) as Record<string, string[]>;
+      const validIds = new Set(initial.photos.map((p) => p.id));
+      const cleaned: Record<string, string[]> = {};
+      for (const [k, ids] of Object.entries(parsed)) {
+        if (!Array.isArray(ids)) continue;
+        const kept = ids.filter((id) => validIds.has(id));
+        if (kept.length > 0) cleaned[k] = kept;
+      }
+      return cleaned;
     } catch {
       return {};
     }
   });
   useEffect(() => {
+    if (!storageKey) return;
     try {
       localStorage.setItem(storageKey, JSON.stringify(itemPhotoMap));
     } catch {
@@ -381,25 +729,29 @@ function DraftEditor({
     return Array.from(map.entries());
   }, [items]);
 
-  const unmappedTargetGroupByView = useMemo(() => {
+  const knownGroupNames = useMemo(
+    () => new Set(groups.map(([g]) => normalizeGroupName(g))),
+    [groups],
+  );
+
+  const allMappedPhotoIds = useMemo(() => {
+    const set = new Set<string>();
+    for (const ids of Object.values(itemPhotoMap)) {
+      for (const id of ids) set.add(id);
+    }
+    return set;
+  }, [itemPhotoMap]);
+
+  const firstGroupByView = useMemo(() => {
     const map: Record<string, string> = {};
-    for (const [groupName, groupItems] of groups) {
+    for (const [groupName] of groups) {
       const areaView = getAreaView(groupName);
-      if (!areaView) continue;
-      if (!map[areaView]) {
-        map[areaView] = groupName;
-        continue;
-      }
-      const prevFirstKey = groups.find(([g]) => g === map[areaView])?.[1]?.[0]?.item_key;
-      const currFirstKey = groupItems[0]?.item_key;
-      const prevHasMapped = prevFirstKey ? (itemPhotoMap[prevFirstKey]?.length || 0) > 0 : false;
-      const currHasMapped = currFirstKey ? (itemPhotoMap[currFirstKey]?.length || 0) > 0 : false;
-      if (prevHasMapped && !currHasMapped) {
+      if (areaView && !map[areaView]) {
         map[areaView] = groupName;
       }
     }
     return map;
-  }, [groups, itemPhotoMap]);
+  }, [groups]);
 
   const activePhotoRequirements = useMemo(() => {
     const reqs = initial.checklist_snapshot.photo_policy.requirements;
@@ -425,6 +777,7 @@ function DraftEditor({
       );
       draftIdRef.current = res.inspection.id;
       versionRef.current = res.inspection.version;
+      setActiveDraftId(res.inspection.id);
       qc.invalidateQueries({ queryKey: ["roster", initial.property_id] });
       qc.invalidateQueries({ queryKey: ["my-properties"] });
       window.history.replaceState(null, "", `/app/inspections/${res.inspection.id}`);
@@ -451,11 +804,12 @@ function DraftEditor({
         await apiJson(`/inspections/${activeId}/discard`, "POST", { reason: "Cleared empty draft" });
         draftIdRef.current = null;
         versionRef.current = 0;
+        setActiveDraftId(null);
         lastSavedRemarksRef.current = "";
         lastSavedNotesRef.current = {};
         setSaveStatus("Not yet saved");
         setError(null);
-        try { localStorage.removeItem(storageKey); } catch { /* ignore */ }
+        try { localStorage.removeItem(`dri:item-photos:${activeId}`); } catch { /* ignore */ }
         qc.invalidateQueries({ queryKey: ["roster", initial.property_id] });
         qc.invalidateQueries({ queryKey: ["my-properties"] });
         if (initial.roster_id) {
@@ -466,7 +820,7 @@ function DraftEditor({
         setError(err instanceof ApiError ? err.message : "Could not clear empty draft.");
       }
     });
-  }, [initial.property_id, initial.roster_id, qc, storageKey]);
+  }, [initial.property_id, initial.roster_id, qc]);
 
   const enqueueSave = useCallback(
     (changedAnswers: { item_key: string; result: "PASS" | "FAIL" | "NA" | null; note: string | null }[], nextRemarks?: string) => {
@@ -564,10 +918,16 @@ function DraftEditor({
     preferredView = "OVERVIEW",
     photoIdToReplace: string | null = null,
     itemKey: string | null = null,
+    areaLabel: string | null = null,
   ) => {
     setCameraError(null);
     pendingViewRef.current = preferredView;
     pendingItemKeyRef.current = itemKey;
+    pendingAreaLabelRef.current =
+      areaLabel ||
+      items.find((it) => it.item_key === itemKey)?.group ||
+      VIEW_LABELS[preferredView] ||
+      preferredView;
     replacePhotoIdRef.current = photoIdToReplace;
     if (fileInputRef.current) {
       fileInputRef.current.value = "";
@@ -592,6 +952,7 @@ function DraftEditor({
     if (!file) {
       replacePhotoIdRef.current = null;
       pendingItemKeyRef.current = null;
+      pendingAreaLabelRef.current = null;
       return;
     }
     setCameraError(null);
@@ -603,6 +964,7 @@ function DraftEditor({
       const captureId = crypto.randomUUID();
       const chosenView = pendingViewRef.current || "OVERVIEW";
       const chosenItemKey = pendingItemKeyRef.current;
+      const chosenAreaLabel = pendingAreaLabelRef.current;
       const toReplace = replacePhotoIdRef.current;
 
       await saveQueueRef.current;
@@ -620,6 +982,7 @@ function DraftEditor({
       fd.append("file", blob, "capture.jpg");
       fd.append("capture_id", captureId);
       fd.append("view_code", chosenView);
+      if (chosenAreaLabel) fd.append("area_label", chosenAreaLabel);
       fd.append("version", String(versionRef.current));
       const res = await apiFetch<{ version: number; photo: PhotoItem }>(
         `/inspections/${activeId}/photos`,
@@ -653,10 +1016,12 @@ function DraftEditor({
       }
       replacePhotoIdRef.current = null;
       pendingItemKeyRef.current = null;
+      pendingAreaLabelRef.current = null;
       setSaveStatus(`Photo saved (${photos.length + (toReplace ? 0 : 1)})`);
     } catch (err) {
       replacePhotoIdRef.current = null;
       pendingItemKeyRef.current = null;
+      pendingAreaLabelRef.current = null;
       setSaveStatus("Photo upload failed");
       setCameraError(err instanceof ApiError ? err.message : (err as Error).message || "Photo upload failed. Retry without losing checks.");
     } finally {
@@ -714,12 +1079,15 @@ function DraftEditor({
 
     for (const [groupName, groupItems] of groups) {
       const areaView = getAreaView(groupName);
-      const isFirstGroupForView = areaView ? unmappedTargetGroupByView[areaView] === groupName : false;
+      const isFirstGroupForView = areaView ? firstGroupByView[areaView] === groupName : false;
       const firstItem = groupItems[0];
       if (!firstItem || !areaView) continue;
       const inlinePhotos = getItemInlinePhotos(
         photos,
         itemPhotoMap,
+        allMappedPhotoIds,
+        knownGroupNames,
+        groupName,
         firstItem.item_key,
         0,
         isFirstGroupForView,
@@ -777,7 +1145,9 @@ function DraftEditor({
         { version: versionRef.current, outcome: computedOutcome },
         { "Idempotency-Key": submitKeyRef.current },
       );
-      try { localStorage.removeItem(storageKey); } catch { /* ignore */ }
+      if (storageKey) {
+        try { localStorage.removeItem(storageKey); } catch { /* ignore */ }
+      }
       onSubmitted(activeId);
     } catch (err) {
       submitKeyRef.current = null;
@@ -810,7 +1180,9 @@ function DraftEditor({
     await saveQueueRef.current;
     const activeId = draftIdRef.current;
     if (!activeId) {
-      try { localStorage.removeItem(storageKey); } catch { /* ignore */ }
+      if (storageKey) {
+        try { localStorage.removeItem(storageKey); } catch { /* ignore */ }
+      }
       setDiscarding(false);
       onDiscarded();
       return;
@@ -819,7 +1191,7 @@ function DraftEditor({
       await apiJson(`/inspections/${activeId}/discard`, "POST", { reason: "Discarded by supervisor" });
       draftIdRef.current = null;
       qc.removeQueries({ queryKey: ["inspection", activeId] });
-      try { localStorage.removeItem(storageKey); } catch { /* ignore */ }
+      try { localStorage.removeItem(`dri:item-photos:${activeId}`); } catch { /* ignore */ }
       onDiscarded();
     } catch (err) {
       setError(err instanceof ApiError ? err.message : "Could not discard draft.");
@@ -928,7 +1300,7 @@ function DraftEditor({
       <div className="stack">
         {groups.map(([groupName, groupItems]) => {
           const areaView = getAreaView(groupName);
-          const isFirstGroupForView = areaView ? unmappedTargetGroupByView[areaView] === groupName : false;
+          const isFirstGroupForView = areaView ? firstGroupByView[areaView] === groupName : false;
           return (
           <section key={groupName} className="stack">
             <h2 style={{ margin: "0.4rem 0 0", fontSize: "1rem", color: "var(--text-muted)" }}>
@@ -940,6 +1312,9 @@ function DraftEditor({
               const inlinePhotos = getItemInlinePhotos(
                 photos,
                 itemPhotoMap,
+                allMappedPhotoIds,
+                knownGroupNames,
+                groupName,
                 it.item_key,
                 idx,
                 isFirstGroupForView,
@@ -975,22 +1350,31 @@ function DraftEditor({
                     {idx === 0 && areaView && ans?.result === "PASS" && (
                       <div className="row-between" style={{ gap: "0.5rem", flexWrap: "wrap", paddingTop: "0.25rem" }}>
                         <span className="small" style={{ color: itemPhotoCount > 0 ? "var(--ok)" : "var(--text-muted)" }}>
-                          {itemPhotoCount >= 1
-                            ? "✓ 1/1 photo captured (max)"
-                            : "Photo required for this area"}
+                          {itemPhotoCount >= 2
+                            ? "✓ 2/2 photos captured (max)"
+                            : itemPhotoCount > 0
+                              ? `✓ ${itemPhotoCount} photo${itemPhotoCount === 1 ? "" : "s"} captured`
+                              : "Photo required for this area"}
                         </span>
                         <button
                           type="button"
                           className="btn btn-sm"
-                          disabled={itemPhotoCount >= 1 || photos.length >= 25 || uploading}
-                          onClick={() => openCamera(areaView, null, it.item_key)}
+                          disabled={itemPhotoCount >= 2 || photos.length >= 25 || uploading}
+                          onClick={() => openCamera(areaView, null, it.item_key, groupName)}
                           style={{
                             whiteSpace: "nowrap",
                             borderColor: itemPhotoCount > 0 ? "var(--ok)" : undefined,
                             color: itemPhotoCount > 0 ? "var(--ok)" : undefined,
                           }}
                         >
-                          <Camera size={14} /> {uploading ? "Uploading..." : itemPhotoCount >= 1 ? "Max 1 reached" : "Capture photo"}
+                          <Camera size={14} />{" "}
+                          {uploading
+                            ? "Uploading..."
+                            : itemPhotoCount >= 2
+                              ? "Max 2 reached"
+                              : itemPhotoCount > 0
+                                ? "Add photo"
+                                : "Capture photo"}
                         </button>
                       </div>
                     )}
@@ -1097,7 +1481,7 @@ function DraftEditor({
                             title="Capture issue photo"
                             aria-label="Capture issue photo"
                             disabled={itemPhotoCount >= 2 || photos.length >= 25 || uploading}
-                            onClick={() => openCamera(areaView || "OVERVIEW", null, it.item_key)}
+                            onClick={() => openCamera(areaView || "OVERVIEW", null, it.item_key, groupName)}
                             style={{
                               whiteSpace: "nowrap",
                               borderColor: itemPhotoCount > 0 ? "var(--ok)" : undefined,
@@ -1160,21 +1544,67 @@ function DraftEditor({
                 Required area photos (tap to capture):
               </div>
               <div className="row" style={{ flexWrap: "wrap", gap: "0.4rem" }}>
-                {activePhotoRequirements.map((req) => {
+                {activePhotoRequirements.flatMap((req) => {
                   const matchingGroups = groups.filter(([groupName]) => {
                     const av = getAreaView(groupName);
                     return av !== null && req.accepted_views.includes(av);
                   });
+                  if (matchingGroups.length > 1) {
+                    return matchingGroups.map(([groupName, groupItems]) => {
+                      const areaView = getAreaView(groupName)!;
+                      const firstItem = groupItems[0];
+                      const isFirst = firstGroupByView[areaView] === groupName;
+                      const count = firstItem
+                        ? getItemInlinePhotos(
+                            photos,
+                            itemPhotoMap,
+                            allMappedPhotoIds,
+                            knownGroupNames,
+                            groupName,
+                            firstItem.item_key,
+                            0,
+                            isFirst,
+                            areaView,
+                          ).length
+                        : 0;
+                      const maxAllowed = 2;
+                      const satisfied = count > 0;
+                      return (
+                        <button
+                          key={`${req.slot}:${groupName}`}
+                          type="button"
+                          className={`btn btn-sm ${satisfied ? "" : "btn-primary"}`}
+                          style={{
+                            borderColor: satisfied ? "var(--ok)" : undefined,
+                            color: satisfied ? "var(--ok)" : undefined,
+                          }}
+                          disabled={count >= maxAllowed || photos.length >= 25 || uploading}
+                          onClick={() => openCamera(areaView, null, firstItem?.item_key || null, groupName)}
+                        >
+                          <Camera size={14} /> {satisfied ? "✓" : "○"} {groupName}
+                        </button>
+                      );
+                    });
+                  }
                   const groupStates = matchingGroups.map(([groupName, groupItems]) => {
                     const areaView = getAreaView(groupName)!;
                     const firstItem = groupItems[0];
-                    const isFirst = unmappedTargetGroupByView[areaView] === groupName;
+                    const isFirst = firstGroupByView[areaView] === groupName;
                     const count = firstItem
-                      ? getItemInlinePhotos(photos, itemPhotoMap, firstItem.item_key, 0, isFirst, areaView).length
+                      ? getItemInlinePhotos(
+                          photos,
+                          itemPhotoMap,
+                          allMappedPhotoIds,
+                          knownGroupNames,
+                          groupName,
+                          firstItem.item_key,
+                          0,
+                          isFirst,
+                          areaView,
+                        ).length
                       : 0;
-                    const isFail = firstItem ? answers[firstItem.item_key]?.result === "FAIL" : false;
-                    const maxAllowed = isFail ? 2 : 1;
-                    return { itemKey: firstItem?.item_key || null, count, maxAllowed };
+                    const maxAllowed = 2;
+                    return { groupName, itemKey: firstItem?.item_key || null, count, maxAllowed };
                   });
                   const satisfied =
                     groupStates.length > 0
@@ -1185,12 +1615,13 @@ function DraftEditor({
                     groupStates.find((g) => g.count === 0) ||
                     groupStates.find((g) => g.count < g.maxAllowed) ||
                     groupStates[0];
-                  const chipLabel = req.slot === "LIVING" || req.accepted_views.includes("LIVING")
+                  const defaultChipLabel = req.slot === "LIVING" || req.accepted_views.includes("LIVING")
                     ? "Common hall"
                     : req.slot === "BATHROOM" || req.accepted_views.includes("BATHROOM")
                       ? "Bathroom"
                       : req.label;
-                  return (
+                  const chipLabel = targetItem?.groupName || defaultChipLabel;
+                  return [(
                     <button
                       key={req.slot}
                       type="button"
@@ -1200,49 +1631,83 @@ function DraftEditor({
                         color: satisfied ? "var(--ok)" : undefined,
                       }}
                       disabled={allAtMax || photos.length >= 25 || uploading}
-                      onClick={() => openCamera(req.accepted_views[0] || "OVERVIEW", null, targetItem?.itemKey || null)}
+                      onClick={() => openCamera(req.accepted_views[0] || "OVERVIEW", null, targetItem?.itemKey || null, chipLabel)}
                     >
                       <Camera size={14} /> {satisfied ? "✓" : "○"} {chipLabel}
                     </button>
-                  );
+                  )];
                 })}
               </div>
             </div>
           )}
 
-          {photos.length > 0 && (
+          {photos.length > 0 && (() => {
+            const draftEntries = photos.map((p) => {
+              const linkedItem = resolveDraftPhotoLink(
+                p,
+                items,
+                groups,
+                itemPhotoMap,
+                answers,
+                firstGroupByView,
+              );
+              const linkedAns = linkedItem ? answers[linkedItem.item_key] : undefined;
+              const isFailPhoto = linkedAns?.result === "FAIL" || p.view_code === "DEFECT";
+              const baseLabel = formatPhotoCardLabel(
+                initial.room_snapshot,
+                { ...p, display_label: null },
+                p.area_label ? undefined : linkedItem?.group,
+              );
+              return { p, linkedItem, linkedAns, isFailPhoto, baseLabel };
+            });
+            const draftBadgeLabels = assignPhotoSequenceLabels(draftEntries.map((e) => e.baseLabel));
+            const draftSlides: LightboxSlide[] = draftEntries
+              .filter(({ p }) => Boolean(p.url || p.thumb_url))
+              .map(({ p, linkedAns, isFailPhoto }) => {
+                const idx = draftEntries.findIndex((e) => e.p.id === p.id);
+                return {
+                  id: p.id,
+                  url: (p.url || p.thumb_url)!,
+                  label: draftBadgeLabels[idx] || "",
+                  status: isFailPhoto ? "FAIL" : linkedAns?.result === "PASS" ? "PASS" : null,
+                  defectNote: isFailPhoto && linkedAns?.note?.trim() ? linkedAns.note.trim() : null,
+                  receivedAt: p.received_at,
+                };
+              });
+            return (
             <div className="photo-grid">
-              {photos.map((p) => {
-                const isUnmapped = Object.values(itemPhotoMap).every((ids) => !ids.includes(p.id));
-                const linkedEntry = Object.entries(itemPhotoMap).find(([, ids]) => ids.includes(p.id));
-                const targetGroupName = isUnmapped ? unmappedTargetGroupByView[p.view_code] : undefined;
-                const fallbackItem = targetGroupName
-                  ? groups.find(([g]) => g === targetGroupName)?.[1]?.[0]
-                  : undefined;
-                const linkedItem = linkedEntry
-                  ? items.find((it) => it.item_key === linkedEntry[0])
-                  : fallbackItem;
-                const linkedAns = linkedItem ? answers[linkedItem.item_key] : undefined;
-                const isFailPhoto = linkedAns?.result === "FAIL" || p.view_code === "DEFECT";
-                const cardLabel = linkedItem?.group || VIEW_LABELS[p.view_code] || p.view_code;
-                const cardStyle = isFailPhoto
-                  ? { background: "#fef2f2", borderColor: "#fecaca" }
-                  : { background: "#f0fdf4", borderColor: "#bbf7d0" };
+              {draftEntries.map(({ p, linkedItem, linkedAns, isFailPhoto }, idx) => {
+                const cardLabel = draftBadgeLabels[idx] || "";
+                const slideIdx = draftSlides.findIndex((s) => s.id === p.id);
                 return (
-                <div key={p.id} className="photo-card" style={cardStyle}>
-                  {p.thumb_url ? <img src={p.thumb_url} alt={cardLabel} /> : null}
+                <div key={p.id} className={`photo-card ${isFailPhoto ? "photo-fail" : "photo-pass"}`}>
+                  <div className="photo-card-top">
+                    <span className="photo-type-badge">{cardLabel}</span>
+                    <StatusBadge status={isFailPhoto ? "FAIL" : "PASS"} />
+                  </div>
+                  {p.thumb_url ? (
+                    <button
+                      type="button"
+                      className="photo-thumb-btn"
+                      aria-label={`View ${cardLabel}`}
+                      onClick={() => slideIdx >= 0 && setDraftLightboxIndex(slideIdx)}
+                    >
+                      <img src={p.thumb_url} alt={cardLabel} />
+                    </button>
+                  ) : (
+                    <div style={{ height: 120, background: "var(--surface-muted)" }} />
+                  )}
                   <div className="photo-card-body">
-                    <strong>{cardLabel}</strong>
                     {isFailPhoto && linkedAns?.note && (
-                      <div className="small" style={{ color: "var(--danger)", lineHeight: 1.3 }}>
+                      <div className="small photo-defect-note">
                         {linkedAns.note}
                       </div>
                     )}
-                    <div className="row" style={{ gap: "0.35rem", flexWrap: "wrap" }}>
+                    <div className="photo-card-actions">
                       <button
                         type="button"
                         className="btn btn-sm"
-                        onClick={() => openCamera(p.view_code, p.id, linkedItem?.item_key || null)}
+                        onClick={() => openCamera(p.view_code, p.id, linkedItem?.item_key || null, p.area_label || linkedItem?.group || null)}
                       >
                         Retake
                       </button>
@@ -1258,8 +1723,17 @@ function DraftEditor({
                 </div>
                 );
               })}
+              {draftLightboxIndex !== null && draftSlides.length > 0 && (
+                <PhotoLightbox
+                  photos={draftSlides}
+                  index={draftLightboxIndex}
+                  onChangeIndex={setDraftLightboxIndex}
+                  onClose={() => setDraftLightboxIndex(null)}
+                />
+              )}
             </div>
-          )}
+            );
+          })()}
         </div>
       </div>
 
@@ -1283,7 +1757,7 @@ function DraftEditor({
       {removePhotoTarget && (
         <ConfirmModal
           title="Remove this photo?"
-          body={`Delete this ${VIEW_LABELS[removePhotoTarget.view_code] || removePhotoTarget.view_code} photo from the draft?`}
+          body={`Delete this ${formatPhotoCardLabel(initial.room_snapshot, removePhotoTarget)} photo from the draft?`}
           confirmLabel="Remove photo"
           danger
           onCancel={() => setRemovePhotoTarget(null)}

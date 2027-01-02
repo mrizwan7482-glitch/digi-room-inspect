@@ -186,8 +186,8 @@ export function RosterPage() {
       <div className="filter-bar">
         <input
           className="input filter-search"
-          placeholder="Search room or ref..."
-          aria-label="Search room or ref"
+          placeholder="Search room..."
+          aria-label="Search room"
           value={search}
           onChange={(e) => setSearch(e.target.value)}
         />
@@ -218,7 +218,6 @@ export function RosterPage() {
                 <th>Status</th>
                 <th>Supervisor</th>
                 <th>Submitted</th>
-                <th>Ref</th>
                 <th>Visits</th>
                 <th>Notes</th>
                 <th>Actions</th>
@@ -227,7 +226,7 @@ export function RosterPage() {
             <tbody>
               {items.length === 0 ? (
                 <tr>
-                  <td colSpan={9} className="muted">No rooms match the selected filters.</td>
+                  <td colSpan={8} className="muted">No rooms match the selected filters.</td>
                 </tr>
               ) : items.map((item) => {
                 const hasNotes = Boolean(item.exclusion_reason || item.access_note);
@@ -255,9 +254,6 @@ export function RosterPage() {
                   </td>
                   <td data-label="Supervisor" className="small">{item.latest_inspection?.supervisor_name || "—"}</td>
                   <td data-label="Submitted" className="small">{item.latest_inspection ? fmtLocalTime(item.latest_inspection.submitted_at) : "—"}</td>
-                  <td data-label="Ref" className="small">
-                    {item.latest_inspection ? <code>{item.latest_inspection.id.slice(0, 8).toUpperCase()}</code> : "—"}
-                  </td>
                   <td data-label="Visits">{item.submitted_visits_count}</td>
                   <td data-label="Notes" className={`small${hasNotes ? "" : " responsive-hide-empty"}`}>
                     <div>
